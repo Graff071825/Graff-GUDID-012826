@@ -1,36 +1,65 @@
 import os
+import re
 import time
 import random
 import base64
+import math
+import glob
+import pathlib
+import concurrent.futures
 from io import BytesIO
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 
 import streamlit as st
 import yaml
 
 # --- PDF/Text processing ---
-from PyPDF2 import PdfReader
+from PyPDF2 import PdfReader, PdfWriter
+
+# Optional OCR libs (recommended on Spaces via packages.txt + requirements.txt)
+try:
+    import pytesseract  # type: ignore
+except Exception:
+    pytesseract = None
+
+try:
+    from pdf2image import convert_from_bytes  # type: ignore
+except Exception:
+    convert_from_bytes = None
+
+try:
+    from PIL import Image  # type: ignore
+except Exception:
+    Image = None
 
 # --- AI SDKs ---
 import google.generativeai as genai
 from openai import OpenAI
 import anthropic
-from xai_sdk import Client as XAIClient
-from xai_sdk.chat import user as xai_user, system as xai_system
 
-# Optional: if you use the separate prompts module
 try:
-    from prompts import BASE_SYSTEM_PROMPT
-except ImportError:
+    from xai_sdk import Client as XAIClient  # type: ignore
+    from xai_sdk.chat import user as xai_user, system as xai_system  # type: ignore
+except Exception:
+    XAIClient = None
+    xai_user = None
+    xai_system = None
+
+# Optional: external prompt module
+try:
+    from prompts import BASE_SYSTEM_PROMPT  # type: ignore
+except Exception:
     BASE_SYSTEM_PROMPT = ""
 
 
 # =========================
-# 1. CONFIG / CONSTANTS
+# 1) CONFIG / CONSTANTS
 # =========================
 
-AI_MODELS = {
+CORAL_COLOR = "#FF7F50"
+
+AI_MODELS: Dict[str, List[str]] = {
     "gemini": [
         "gemini-2.5-flash",
         "gemini-3-flash-preview",
@@ -42,8 +71,10 @@ AI_MODELS = {
         "gpt-4.1-mini",
     ],
     "anthropic": [
+        # keep a few popular, user can still type custom model via advanced override if needed
         "claude-3-5-sonnet-20241022",
         "claude-3-5-haiku-20241022",
+        "claude-3-opus-20240229",
     ],
     "xai": [
         "grok-4-fast-reasoning",
@@ -51,202 +82,78 @@ AI_MODELS = {
     ],
 }
 
-LANG_LABELS = {
-    "en": "English",
-    "zh": "繁體中文",
-}
-
-THEME_MODE_LABELS = {
-    "light": "Light",
-    "dark": "Dark",
-}
+LANG_LABELS = {"en": "English", "zh": "繁體中文"}
+THEME_MODE_LABELS = {"light": "Light", "dark": "Dark"}
 
 # 20 painter-based “WOW” themes
 PAINTER_THEMES = [
-    {
-        "id": "vangogh_starry",
-        "name_en": "Van Gogh · Starry Night",
-        "name_zh": "梵谷·星夜",
-        "primary": "#1B3B6F",
-        "secondary": "#F4D03F",
-        "accent": "#F39C12",
-        "bg": "#0B1020",
-    },
-    {
-        "id": "monet_waterlilies",
-        "name_en": "Monet · Water Lilies",
-        "name_zh": "莫內·睡蓮",
-        "primary": "#5DADE2",
-        "secondary": "#ABEBC6",
-        "accent": "#F9E79F",
-        "bg": "#F4F9FB",
-    },
-    {
-        "id": "klimt_gold",
-        "name_en": "Klimt · Golden Leaf",
-        "name_zh": "克林姆·金色",
-        "primary": "#D4AC0D",
-        "secondary": "#FAD7A0",
-        "accent": "#CD6155",
-        "bg": "#FEF9E7",
-    },
-    {
-        "id": "picasso_blue",
-        "name_en": "Picasso · Blue Period",
-        "name_zh": "畢卡索·藍色時期",
-        "primary": "#154360",
-        "secondary": "#5DADE2",
-        "accent": "#A569BD",
-        "bg": "#EBF5FB",
-    },
-    {
-        "id": "hokusai_wave",
-        "name_en": "Hokusai · Great Wave",
-        "name_zh": "北齋·神奈川沖浪裏",
-        "primary": "#154360",
-        "secondary": "#1ABC9C",
-        "accent": "#E67E22",
-        "bg": "#ECF0F1",
-    },
-    {
-        "id": "matisse_cutouts",
-        "name_en": "Matisse · Cut-Outs",
-        "name_zh": "馬諦斯·剪紙",
-        "primary": "#E74C3C",
-        "secondary": "#3498DB",
-        "accent": "#F1C40F",
-        "bg": "#FDFEFE",
-    },
-    {
-        "id": "rothko_sunset",
-        "name_en": "Rothko · Sunset Fields",
-        "name_zh": "羅斯科·暮色",
-        "primary": "#922B21",
-        "secondary": "#E59866",
-        "accent": "#AF601A",
-        "bg": "#FDF2E9",
-    },
-    {
-        "id": "dali_surreal",
-        "name_en": "Dali · Surreal Sands",
-        "name_zh": "達利·超現實",
-        "primary": "#7D6608",
-        "secondary": "#F8C471",
-        "accent": "#1F618D",
-        "bg": "#FEF5E7",
-    },
-    {
-        "id": "turner_mist",
-        "name_en": "Turner · Misty Harbor",
-        "name_zh": "透納·迷霧港灣",
-        "primary": "#566573",
-        "secondary": "#AEB6BF",
-        "accent": "#F7DC6F",
-        "bg": "#F8F9F9",
-    },
-    {
-        "id": "pollock_drip",
-        "name_en": "Pollock · Drip Energy",
-        "name_zh": "波洛克·飛濺",
-        "primary": "#2E86C1",
-        "secondary": "#F4D03F",
-        "accent": "#C0392B",
-        "bg": "#FBFCFC",
-    },
-    {
-        "id": "seurat_pointillism",
-        "name_en": "Seurat · Pointillism",
-        "name_zh": "修拉·點彩",
-        "primary": "#1F618D",
-        "secondary": "#F7DC6F",
-        "accent": "#52BE80",
-        "bg": "#FDFEFE",
-    },
-    {
-        "id": "frida_viva",
-        "name_en": "Frida · Viva Color",
-        "name_zh": "芙烈達·生命色塊",
-        "primary": "#196F3D",
-        "secondary": "#EC7063",
-        "accent": "#F4D03F",
-        "bg": "#FEF9E7",
-    },
-    {
-        "id": "cezanne_mountains",
-        "name_en": "Cézanne · Mountains",
-        "name_zh": "塞尚·群山",
-        "primary": "#2E86C1",
-        "secondary": "#A9CCE3",
-        "accent": "#58D68D",
-        "bg": "#EBF5FB",
-    },
-    {
-        "id": "bosch_fantasy",
-        "name_en": "Bosch · Dreamscape",
-        "name_zh": "波希·夢境",
-        "primary": "#512E5F",
-        "secondary": "#A569BD",
-        "accent": "#F5B041",
-        "bg": "#FDF2E9",
-    },
-    {
-        "id": "rembrandt_chiaroscuro",
-        "name_en": "Rembrandt · Chiaroscuro",
-        "name_zh": "林布蘭·明暗",
-        "primary": "#6E2C00",
-        "secondary": "#CA6F1E",
-        "accent": "#F7DC6F",
-        "bg": "#FBEEE6",
-    },
-    {
-        "id": "vermeer_light",
-        "name_en": "Vermeer · Soft Light",
-        "name_zh": "維梅爾·靜光",
-        "primary": "#1F618D",
-        "secondary": "#F7DC6F",
-        "accent": "#A2D9CE",
-        "bg": "#FEF9E7",
-    },
-    {
-        "id": "kandinsky_abstract",
-        "name_en": "Kandinsky · Abstract Rhythm",
-        "name_zh": "康丁斯基·抽象律動",
-        "primary": "#2E86C1",
-        "secondary": "#F4D03F",
-        "accent": "#E74C3C",
-        "bg": "#FBFCFC",
-    },
-    {
-        "id": "chagall_dream",
-        "name_en": "Chagall · Midnight Dream",
-        "name_zh": "夏卡爾·午夜夢",
-        "primary": "#1A237E",
-        "secondary": "#5C6BC0",
-        "accent": "#FFCA28",
-        "bg": "#E8EAF6",
-    },
-    {
-        "id": "yayoi_polka",
-        "name_en": "Yayoi Kusama · Polka Infinity",
-        "name_zh": "草間彌生·圓點無限",
-        "primary": "#C0392B",
-        "secondary": "#F7DC6F",
-        "accent": "#27AE60",
-        "bg": "#FDEDEC",
-    },
-    {
-        "id": "haring_pop",
-        "name_en": "Keith Haring · Pop Lines",
-        "name_zh": "哈林·塗鴉線條",
-        "primary": "#212F3C",
-        "secondary": "#E74C3C",
-        "accent": "#F1C40F",
-        "bg": "#FDFEFE",
-    },
+    {"id": "vangogh_starry", "name_en": "Van Gogh · Starry Night", "name_zh": "梵谷·星夜",
+     "primary": "#1B3B6F", "secondary": "#F4D03F", "accent": "#F39C12", "bg": "#0B1020"},
+    {"id": "monet_waterlilies", "name_en": "Monet · Water Lilies", "name_zh": "莫內·睡蓮",
+     "primary": "#5DADE2", "secondary": "#ABEBC6", "accent": "#F9E79F", "bg": "#F4F9FB"},
+    {"id": "klimt_gold", "name_en": "Klimt · Golden Leaf", "name_zh": "克林姆·金色",
+     "primary": "#D4AC0D", "secondary": "#FAD7A0", "accent": "#CD6155", "bg": "#FEF9E7"},
+    {"id": "picasso_blue", "name_en": "Picasso · Blue Period", "name_zh": "畢卡索·藍色時期",
+     "primary": "#154360", "secondary": "#5DADE2", "accent": "#A569BD", "bg": "#EBF5FB"},
+    {"id": "hokusai_wave", "name_en": "Hokusai · Great Wave", "name_zh": "北齋·神奈川沖浪裏",
+     "primary": "#154360", "secondary": "#1ABC9C", "accent": "#E67E22", "bg": "#ECF0F1"},
+    {"id": "matisse_cutouts", "name_en": "Matisse · Cut-Outs", "name_zh": "馬諦斯·剪紙",
+     "primary": "#E74C3C", "secondary": "#3498DB", "accent": "#F1C40F", "bg": "#FDFEFE"},
+    {"id": "rothko_sunset", "name_en": "Rothko · Sunset Fields", "name_zh": "羅斯科·暮色",
+     "primary": "#922B21", "secondary": "#E59866", "accent": "#AF601A", "bg": "#FDF2E9"},
+    {"id": "dali_surreal", "name_en": "Dali · Surreal Sands", "name_zh": "達利·超現實",
+     "primary": "#7D6608", "secondary": "#F8C471", "accent": "#1F618D", "bg": "#FEF5E7"},
+    {"id": "turner_mist", "name_en": "Turner · Misty Harbor", "name_zh": "透納·迷霧港灣",
+     "primary": "#566573", "secondary": "#AEB6BF", "accent": "#F7DC6F", "bg": "#F8F9F9"},
+    {"id": "pollock_drip", "name_en": "Pollock · Drip Energy", "name_zh": "波洛克·飛濺",
+     "primary": "#2E86C1", "secondary": "#F4D03F", "accent": "#C0392B", "bg": "#FBFCFC"},
+    {"id": "seurat_pointillism", "name_en": "Seurat · Pointillism", "name_zh": "修拉·點彩",
+     "primary": "#1F618D", "secondary": "#F7DC6F", "accent": "#52BE80", "bg": "#FDFEFE"},
+    {"id": "frida_viva", "name_en": "Frida · Viva Color", "name_zh": "芙烈達·生命色塊",
+     "primary": "#196F3D", "secondary": "#EC7063", "accent": "#F4D03F", "bg": "#FEF9E7"},
+    {"id": "cezanne_mountains", "name_en": "Cézanne · Mountains", "name_zh": "塞尚·群山",
+     "primary": "#2E86C1", "secondary": "#A9CCE3", "accent": "#58D68D", "bg": "#EBF5FB"},
+    {"id": "bosch_fantasy", "name_en": "Bosch · Dreamscape", "name_zh": "波希·夢境",
+     "primary": "#512E5F", "secondary": "#A569BD", "accent": "#F5B041", "bg": "#FDF2E9"},
+    {"id": "rembrandt_chiaroscuro", "name_en": "Rembrandt · Chiaroscuro", "name_zh": "林布蘭·明暗",
+     "primary": "#6E2C00", "secondary": "#CA6F1E", "accent": "#F7DC6F", "bg": "#FBEEE6"},
+    {"id": "vermeer_light", "name_en": "Vermeer · Soft Light", "name_zh": "維梅爾·靜光",
+     "primary": "#1F618D", "secondary": "#F7DC6F", "accent": "#A2D9CE", "bg": "#FEF9E7"},
+    {"id": "kandinsky_abstract", "name_en": "Kandinsky · Abstract Rhythm", "name_zh": "康丁斯基·抽象律動",
+     "primary": "#2E86C1", "secondary": "#F4D03F", "accent": "#E74C3C", "bg": "#FBFCFC"},
+    {"id": "chagall_dream", "name_en": "Chagall · Midnight Dream", "name_zh": "夏卡爾·午夜夢",
+     "primary": "#1A237E", "secondary": "#5C6BC0", "accent": "#FFCA28", "bg": "#E8EAF6"},
+    {"id": "yayoi_polka", "name_en": "Yayoi Kusama · Polka Infinity", "name_zh": "草間彌生·圓點無限",
+     "primary": "#C0392B", "secondary": "#F7DC6F", "accent": "#27AE60", "bg": "#FDEDEC"},
+    {"id": "haring_pop", "name_en": "Keith Haring · Pop Lines", "name_zh": "哈林·塗鴉線條",
+     "primary": "#212F3C", "secondary": "#E74C3C", "accent": "#F1C40F", "bg": "#FDFEFE"},
 ]
 
-CORAL_COLOR = "#FF7F50"
+DEFAULT_MAX_TOKENS = 12000
 
+I18N = {
+    "en": {
+        "title": "Agentic AI Document Intelligence Studio · Painter Edition",
+        "subtitle": "Document → OCR → Organized Markdown → Agent Chains → Intelligence",
+        "settings": "Settings",
+        "api_keys": "API Keys (Client-Side Only)",
+        "theme": "Painter Style",
+        "jackpot": "Style Jackpot",
+    },
+    "zh": {
+        "title": "Agentic AI 文件智慧工作室 · 畫家風格版",
+        "subtitle": "文件 → OCR → 結構化 Markdown → 多代理鏈 → 智慧輸出",
+        "settings": "設定",
+        "api_keys": "API 金鑰（僅存記憶體）",
+        "theme": "畫家風格",
+        "jackpot": "風格轉盤",
+    },
+}
+
+
+# =========================
+# 2) DATA STRUCTURES
+# =========================
 
 @dataclass
 class AgentConfig:
@@ -258,6 +165,7 @@ class AgentConfig:
     temperature: float
     system_prompt: str
     provider: str
+    skills: List[str]
 
 
 @dataclass
@@ -273,30 +181,234 @@ class AppState:
 
 
 # =========================
-# 2. SESSION INIT
+# 3) HELPERS
 # =========================
+
+def now_ts() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def log_event(kind: str, msg: str):
+    st.session_state.execution_log.append({"time": now_ts(), "type": kind, "msg": msg})
+
+
+def clamp(n: float, a: float, b: float) -> float:
+    return max(a, min(b, n))
+
+
+def safe_read_text(path: str) -> str:
+    if not os.path.exists(path):
+        return ""
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+def safe_write_text(path: str, content: str):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def parse_page_ranges(spec: str, max_pages: int) -> List[int]:
+    """
+    spec examples:
+      "1-5, 10, 15-20" (1-based)
+    returns 0-based sorted unique page indexes within [0, max_pages-1]
+    """
+    spec = (spec or "").strip()
+    if not spec:
+        return []
+    out = set()
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    for part in parts:
+        m = re.match(r"^(\d+)\s*-\s*(\d+)$", part)
+        if m:
+            a = int(m.group(1))
+            b = int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for x in range(a, b + 1):
+                idx = x - 1
+                if 0 <= idx < max_pages:
+                    out.add(idx)
+        else:
+            if part.isdigit():
+                idx = int(part) - 1
+                if 0 <= idx < max_pages:
+                    out.add(idx)
+    return sorted(out)
+
+
+def pdf_bytes_trim_pages(pdf_bytes: bytes, pages_0_based: List[int]) -> bytes:
+    reader = PdfReader(BytesIO(pdf_bytes))
+    writer = PdfWriter()
+    for p in pages_0_based:
+        if 0 <= p < len(reader.pages):
+            writer.add_page(reader.pages[p])
+    buf = BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def render_pdf_viewer(uploaded_file):
+    if not uploaded_file:
+        return
+    b64 = base64.b64encode(uploaded_file.getvalue()).decode("utf-8")
+    pdf_display = (
+        f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="650" '
+        f'type="application/pdf"></iframe>'
+    )
+    st.markdown(pdf_display, unsafe_allow_html=True)
+
+
+def extract_pdf_pages_text(uploaded_file, selected_pages: List[int]) -> str:
+    if not uploaded_file:
+        return ""
+    reader = PdfReader(uploaded_file)
+    texts = []
+    for p in selected_pages:
+        if 0 <= p < len(reader.pages):
+            try:
+                page_text = reader.pages[p].extract_text() or ""
+            except Exception:
+                page_text = ""
+            texts.append(f"\n\n--- Page {p+1} ---\n{page_text}")
+    return "\n".join(texts).strip()
+
+
+# =========================
+# 4) SKILL.md PARSING + INJECTION
+# =========================
+
+def parse_skill_sections(skill_md: str) -> Dict[str, str]:
+    """
+    Simple heading-based parser:
+      ## skill_name
+      ...content...
+    returns dict skill_name -> content block (excluding heading)
+    """
+    if not skill_md.strip():
+        return {}
+    lines = skill_md.splitlines()
+    sections: Dict[str, List[str]] = {}
+    current = None
+    for line in lines:
+        m = re.match(r"^\s*##\s+(.+?)\s*$", line)
+        if m:
+            current = m.group(1).strip()
+            sections[current] = []
+            continue
+        if current is not None:
+            sections[current].append(line)
+    return {k: "\n".join(v).strip() for k, v in sections.items()}
+
+
+def build_system_prompt_with_skills(agent_prompt: str, agent_skills: List[str], skill_md: str) -> str:
+    base = (BASE_SYSTEM_PROMPT or "").strip()
+    a = (agent_prompt or "").strip()
+    skills_text = ""
+    sections = parse_skill_sections(skill_md)
+    if agent_skills:
+        picked = []
+        for s in agent_skills:
+            if s in sections and sections[s].strip():
+                picked.append(f"## {s}\n{sections[s]}")
+        if picked:
+            skills_text = "\n\n".join(picked)
+        else:
+            # fallback: include whole SKILL.md if skills specified but headings missing
+            skills_text = skill_md.strip()
+    else:
+        # if no skills specified, still allow global SKILL.md to act as constraints
+        skills_text = skill_md.strip()
+
+    chunks = [c for c in [base, a, skills_text] if c]
+    return "\n\n".join(chunks).strip()
+
+
+# =========================
+# 5) agents.yaml LOAD + NORMALIZATION
+# =========================
+
+def normalize_agents_yaml(raw: Any) -> Dict[str, Any]:
+    """
+    Accepts flexible schemas and aligns to:
+    agents:
+      - id, name, description, provider, model, temperature, max_tokens, system_prompt, skills
+    """
+    if not isinstance(raw, dict):
+        return {"agents": []}
+
+    agents_in = raw.get("agents", raw.get("agent", raw.get("items", [])))
+    if not isinstance(agents_in, list):
+        agents_in = []
+
+    out_agents = []
+    for i, a in enumerate(agents_in):
+        if not isinstance(a, dict):
+            continue
+        name = a.get("name") or a.get("title") or f"Agent {i+1}"
+        aid = a.get("id") or a.get("slug") or re.sub(r"[^a-z0-9_]+", "_", str(name).lower()).strip("_") or f"agent_{i+1}"
+        provider = a.get("provider") or a.get("backend") or "gemini"
+
+        # allow "default_model" as spec mentioned
+        model = a.get("model") or a.get("default_model")
+        if not model:
+            model = AI_MODELS.get(provider, ["gpt-4o-mini"])[0]
+
+        max_tokens = int(a.get("max_tokens", DEFAULT_MAX_TOKENS) or DEFAULT_MAX_TOKENS)
+        temperature = float(a.get("temperature", 0.2) or 0.2)
+
+        system_prompt = a.get("system_prompt") or a.get("prompt") or a.get("system") or ""
+        description = a.get("description") or a.get("role") or ""
+        skills = a.get("skills") or []
+        if isinstance(skills, str):
+            skills = [s.strip() for s in skills.split(",") if s.strip()]
+        if not isinstance(skills, list):
+            skills = []
+
+        out_agents.append(
+            {
+                "id": aid,
+                "name": str(name),
+                "description": str(description),
+                "provider": str(provider),
+                "model": str(model),
+                "max_tokens": int(clamp(max_tokens, 256, DEFAULT_MAX_TOKENS)),
+                "temperature": float(clamp(temperature, 0.0, 1.0)),
+                "system_prompt": str(system_prompt),
+                "skills": skills,
+            }
+        )
+    return {"agents": out_agents}
+
 
 def load_agents_yaml(path: str) -> List[AgentConfig]:
     if not os.path.exists(path):
         return []
     with open(path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    agents = []
-    for a in data.get("agents", []):
+        raw = yaml.safe_load(f) or {}
+    aligned = normalize_agents_yaml(raw)
+    agents: List[AgentConfig] = []
+    for a in aligned.get("agents", []):
         agents.append(
             AgentConfig(
                 id=a["id"],
                 name=a["name"],
                 description=a.get("description", ""),
-                model=a["model"],
-                max_tokens=int(a.get("max_tokens", 12000)),
+                model=a.get("model", "gemini-2.5-flash"),
+                max_tokens=int(a.get("max_tokens", DEFAULT_MAX_TOKENS)),
                 temperature=float(a.get("temperature", 0.2)),
                 system_prompt=a.get("system_prompt", ""),
-                provider=a["provider"],
+                provider=a.get("provider", "gemini"),
+                skills=a.get("skills", []) or [],
             )
         )
     return agents
 
+
+# =========================
+# 6) SESSION INIT
+# =========================
 
 def init_session_state():
     if "app_state" not in st.session_state:
@@ -308,8 +420,13 @@ def init_session_state():
                 "xai": os.getenv("XAI_API_KEY"),
             }
         )
+
+    if "skill_md" not in st.session_state:
+        st.session_state.skill_md = safe_read_text("SKILL.md")
+
     if "agents" not in st.session_state:
         st.session_state.agents = load_agents_yaml("agents.yaml")
+
     if "pipeline_results" not in st.session_state:
         st.session_state.pipeline_results = {}
     if "pipeline_inputs" not in st.session_state:
@@ -324,17 +441,33 @@ def init_session_state():
             "provider_calls": {"gemini": 0, "openai": 0, "anthropic": 0, "xai": 0},
             "tokens_used": 0,
             "last_run_duration": 0.0,
+            "last_error": "",
         }
     if "agent_status" not in st.session_state:
         st.session_state.agent_status = {a.id: "idle" for a in st.session_state.agents}
+
     if "ocr_text" not in st.session_state:
         st.session_state.ocr_text = ""
+
+    if "doc_workspace" not in st.session_state:
+        st.session_state.doc_workspace = {
+            "raw_text": "",
+            "organized_md": "",
+            "keywords": "Class I, Class II, Class III, 510(k), contraindication, adverse event",
+        }
+
     if "note_content" not in st.session_state:
         st.session_state.note_content = ""
 
+    if "toc_md" not in st.session_state:
+        st.session_state.toc_md = ""
+
+    if "uploaded_pdf_bytes" not in st.session_state:
+        st.session_state.uploaded_pdf_bytes = None
+
 
 # =========================
-# 3. THEME & STYLING
+# 7) THEME & STYLING
 # =========================
 
 def get_current_theme() -> Dict[str, str]:
@@ -362,6 +495,9 @@ def inject_global_css():
         --text-color: {text_color};
         --coral: {CORAL_COLOR};
     }}
+    html, body, [class*="css"] {{
+        font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji";
+    }}
     body {{
         background: radial-gradient(circle at top, var(--bg-color) 0%, #02040f 100%);
         color: var(--text-color);
@@ -378,13 +514,14 @@ def inject_global_css():
         padding: 0.1rem 0.8rem;
         font-size: 0.7rem;
         border: 1px solid rgba(255,255,255,0.3);
+        margin-left: .35rem;
     }}
     .mana-orb {{
-        width: 80px;
-        height: 80px;
+        width: 76px;
+        height: 76px;
         border-radius: 50%;
         background: radial-gradient(circle at 30% 30%, #ffffff, var(--accent));
-        box-shadow: 0 0 25px rgba(130, 224, 170, 0.8);
+        box-shadow: 0 0 22px rgba(130, 224, 170, 0.72);
         position: relative;
     }}
     .mana-orb-inner {{
@@ -392,19 +529,16 @@ def inject_global_css():
         inset: 10px;
         border-radius: 50%;
         background: radial-gradient(circle at 20% 20%, rgba(255,255,255,0.8), transparent);
-        animation: pulse 2s infinite;
+        animation: pulse 2.2s infinite;
     }}
     @keyframes pulse {{
-        0% {{ box-shadow: 0 0 0 0 rgba(130,224,170,0.6); }}
+        0% {{ box-shadow: 0 0 0 0 rgba(130,224,170,0.55); }}
         70% {{ box-shadow: 0 0 0 18px rgba(130,224,170,0); }}
         100% {{ box-shadow: 0 0 0 0 rgba(130,224,170,0); }}
     }}
     .status-dot {{
-        height: 10px;
-        width: 10px;
-        border-radius: 50%;
-        display: inline-block;
-        margin-right: 4px;
+        height: 10px; width: 10px; border-radius: 50%;
+        display: inline-block; margin-right: 6px; transform: translateY(1px);
     }}
     .status-dot-idle {{ background: #95A5A6; }}
     .status-dot-running {{ background: #F4D03F; animation: blink 1s infinite; }}
@@ -415,21 +549,18 @@ def inject_global_css():
         50% {{ opacity: 1; }}
         100% {{ opacity: 0.2; }}
     }}
-    .coral-text {{
-        color: {CORAL_COLOR};
-        font-weight: 600;
-    }}
+    .coral-text {{ color: var(--coral); font-weight: 650; }}
+    .mini-muted {{ opacity: .78; font-size: .86rem; }}
     </style>
     """
     st.markdown(css, unsafe_allow_html=True)
 
 
 # =========================
-# 4. API KEY HANDLING
+# 8) API KEY HANDLING (env-first, UI fallback)
 # =========================
 
 def get_api_key(provider: str) -> Optional[str]:
-    # Prefer environment (do not show), fallback to session/UI field
     key_env = None
     if provider == "gemini":
         key_env = os.getenv("GEMINI_API_KEY") or os.getenv("API_KEY")
@@ -448,121 +579,154 @@ def get_api_key(provider: str) -> Optional[str]:
 
 
 def api_key_input_ui():
-    st.subheader("🔐 API Keys (Client-Side Only)")
+    lang = st.session_state.app_state.language
+    st.subheader(I18N[lang]["api_keys"])
     st.caption(
-        "Keys stay in memory only. In production on Hugging Face Spaces, prefer environment variables."
+        "Env secrets are preferred on Hugging Face Spaces. "
+        "If no env key exists, you can input it here; it stays in memory only."
     )
 
     cols = st.columns(4)
     providers = ["gemini", "openai", "anthropic", "xai"]
     labels = ["Google Gemini", "OpenAI", "Anthropic", "Grok (xAI)"]
+
     for col, provider, label in zip(cols, providers, labels):
         with col:
-            env_present = get_api_key(provider) is not None
+            env_present = (
+                (provider == "gemini" and (os.getenv("GEMINI_API_KEY") or os.getenv("API_KEY"))) or
+                (provider == "openai" and os.getenv("OPENAI_API_KEY")) or
+                (provider == "anthropic" and os.getenv("ANTHROPIC_API_KEY")) or
+                (provider == "xai" and os.getenv("XAI_API_KEY"))
+            )
             if env_present:
-                st.success(f"{label}: using env var")
+                st.success(f"{label}: ●●●●●● [System Default]")
             else:
-                val = st.text_input(
-                    f"{label} API Key",
-                    type="password",
-                    key=f"{provider}_manual_api_key",
-                )
+                val = st.text_input(f"{label} API Key", type="password", key=f"{provider}_manual_api_key")
                 if val:
                     st.session_state.app_state.api_keys[provider] = val
 
 
 # =========================
-# 5. PROVIDER CALLS
+# 9) PROVIDER CALLS + RETRY
 # =========================
+
+def retry_with_backoff(fn, *, max_attempts=4, base_delay=0.8, max_delay=10.0, retry_on=(429, 500, 502, 503, 504)):
+    """
+    Generic jittered exponential backoff.
+    - For SDKs that raise exceptions without status codes, we still retry on certain message patterns.
+    """
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            should_retry = any(x in msg for x in ["rate limit", "429", "timeout", "temporarily", "overloaded", "try again"])  # heuristic
+            if not should_retry and attempt >= max_attempts:
+                raise
+            delay = min(max_delay, base_delay * (2 ** (attempt - 1)) + random.random() * 0.25)
+            time.sleep(delay)
+    raise last_err  # pragma: no cover
+
 
 def call_gemini(model: str, system_prompt: str, user_input: str,
                 max_tokens: int, temperature: float, api_key: str) -> str:
     genai.configure(api_key=api_key)
     model_client = genai.GenerativeModel(
         model_name=model,
-        system_instruction=(system_prompt or BASE_SYSTEM_PROMPT or None),
+        system_instruction=system_prompt or (BASE_SYSTEM_PROMPT or None),
     )
 
-    try:
-        response = model_client.generate_content(
+    def _go():
+        return model_client.generate_content(
             [user_input],
-            generation_config={
-                "temperature": float(temperature),
-                "max_output_tokens": int(max_tokens),
-            },
+            generation_config={"temperature": float(temperature), "max_output_tokens": int(max_tokens)},
         )
+
+    try:
+        response = retry_with_backoff(_go)
     except Exception as e:
         msg = str(e)
         upper_msg = msg.upper()
-        if "SAFETY" in upper_msg or "HARM_" in upper_msg or "HARM CATEGORY" in upper_msg:
+        if "SAFETY" in upper_msg or "HARM_" in upper_msg:
             return (
-                "⚠️ Gemini 已封鎖此輸入，原因與其內建安全機制相關。\n"
-                "建議：\n"
-                "- 嘗試稍微調整描述方式，避免過於敏感或模糊的語句；或\n"
-                "- 在此情境下可改用 OpenAI / Anthropic / Grok 等其他模型執行相同步驟。"
+                "⚠️ Gemini blocked the input due to safety policy.\n"
+                "Try rephrasing or use another provider for this step."
             )
-        return f"⚠️ Gemini 呼叫失敗：{msg}"
+        return f"⚠️ Gemini call failed: {msg}"
 
     try:
         return response.text
     except Exception:
+        # best-effort fallback parsing
         if hasattr(response, "candidates") and response.candidates:
             parts = response.candidates[0].content.parts
-            txt = "".join(
-                getattr(p, "text", "") for p in parts
-                if hasattr(p, "text")
-            )
+            txt = "".join(getattr(p, "text", "") for p in parts if hasattr(p, "text"))
             if txt.strip():
                 return txt
-        return "⚠️ 無法從 Gemini 回應中解析文字內容。"
+        return "⚠️ Unable to parse text from Gemini response."
 
 
 def call_openai(model: str, system_prompt: str, user_input: str,
-                max_tokens: int, temperature: float, api_key: str) -> str:
+                max_tokens: int, temperature: float, api_key: str) -> Tuple[str, int]:
     client = OpenAI(api_key=api_key)
-    messages = []
-    if BASE_SYSTEM_PROMPT or system_prompt:
-        messages.append({"role": "system", "content": (BASE_SYSTEM_PROMPT + "\n\n" + system_prompt)})
-    else:
-        messages.append({"role": "system", "content": "You are a helpful regulatory assistant."})
-    messages.append({"role": "user", "content": user_input})
+    sys = system_prompt.strip() if system_prompt.strip() else "You are a helpful assistant."
+    messages = [{"role": "system", "content": sys}, {"role": "user", "content": user_input}]
 
-    resp = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=temperature,
-    )
-    return resp.choices[0].message.content
+    def _go():
+        return client.chat.completions.create(
+            model=model, messages=messages, max_tokens=max_tokens, temperature=temperature
+        )
+
+    resp = retry_with_backoff(_go)
+    out = resp.choices[0].message.content or ""
+    used = 0
+    try:
+        used = int(resp.usage.total_tokens or 0)
+    except Exception:
+        used = 0
+    return out, used
 
 
 def call_anthropic(model: str, system_prompt: str, user_input: str,
-                   max_tokens: int, temperature: float, api_key: str) -> str:
+                   max_tokens: int, temperature: float, api_key: str) -> Tuple[str, int]:
     client = anthropic.Anthropic(api_key=api_key)
-    m = client.messages.create(
-        model=model,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        system=(BASE_SYSTEM_PROMPT + "\n\n" + system_prompt) if system_prompt else BASE_SYSTEM_PROMPT,
-        messages=[
-            {"role": "user", "content": user_input},
-        ],
-    )
-    return "".join(block.text for block in m.content if hasattr(block, "text"))
+
+    def _go():
+        return client.messages.create(
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            system=system_prompt if system_prompt else (BASE_SYSTEM_PROMPT or ""),
+            messages=[{"role": "user", "content": user_input}],
+        )
+
+    m = retry_with_backoff(_go)
+    out = "".join(block.text for block in m.content if hasattr(block, "text"))
+    used = 0
+    try:
+        # anthropic python SDK varies; best effort:
+        used = int(getattr(m, "usage", {}).get("input_tokens", 0) + getattr(m, "usage", {}).get("output_tokens", 0))  # type: ignore
+    except Exception:
+        used = 0
+    return out, used
 
 
 def call_xai(model: str, system_prompt: str, user_input: str,
-             max_tokens: int, temperature: float, api_key: str) -> str:
+             max_tokens: int, temperature: float, api_key: str) -> Tuple[str, int]:
+    if XAIClient is None:
+        raise RuntimeError("xai_sdk not installed. Add it to requirements.txt to use Grok models.")
     client = XAIClient(api_key=api_key, timeout=3600)
     chat = client.chat.create(model=model)
-    sys_text = (BASE_SYSTEM_PROMPT + "\n\n" + system_prompt) if system_prompt else BASE_SYSTEM_PROMPT
-    chat.append(xai_system(sys_text or "You are Grok, a highly intelligent, helpful AI assistant."))
+    chat.append(xai_system(system_prompt or "You are Grok, a highly intelligent, helpful AI assistant."))
     chat.append(xai_user(user_input))
-    response = chat.sample(
-        max_output_tokens=max_tokens,
-        temperature=temperature,
-    )
-    return response.content
+
+    def _go():
+        return chat.sample(max_output_tokens=max_tokens, temperature=temperature)
+
+    response = retry_with_backoff(_go)
+    return response.content or "", 0
 
 
 def run_agent(agent: AgentConfig, input_text: str) -> str:
@@ -571,20 +735,23 @@ def run_agent(agent: AgentConfig, input_text: str) -> str:
     if not api_key:
         raise RuntimeError(f"No API key configured for provider '{provider}'")
 
-    system_prompt = agent.system_prompt or ""
+    # inject SKILL.md + BASE_SYSTEM_PROMPT
+    system_prompt = build_system_prompt_with_skills(agent.system_prompt, agent.skills, st.session_state.skill_md)
     model = agent.model
     t0 = time.time()
-
     st.session_state.agent_status[agent.id] = "running"
+
+    out = ""
+    used_tokens = 0
 
     if provider == "gemini":
         out = call_gemini(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
     elif provider == "openai":
-        out = call_openai(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
+        out, used_tokens = call_openai(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
     elif provider == "anthropic":
-        out = call_anthropic(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
+        out, used_tokens = call_anthropic(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
     elif provider == "xai":
-        out = call_xai(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
+        out, used_tokens = call_xai(model, system_prompt, input_text, agent.max_tokens, agent.temperature, api_key)
     else:
         st.session_state.agent_status[agent.id] = "error"
         raise ValueError(f"Unsupported provider: {provider}")
@@ -593,7 +760,9 @@ def run_agent(agent: AgentConfig, input_text: str) -> str:
     st.session_state.metrics["provider_calls"][provider] += 1
     st.session_state.metrics["total_runs"] += 1
     st.session_state.metrics["last_run_duration"] = duration
+    st.session_state.metrics["tokens_used"] += int(max(0, used_tokens))
 
+    # Gamified meters
     st.session_state.app_state.mana = max(0, st.session_state.app_state.mana - 20)
     st.session_state.app_state.experience += 10
     st.session_state.app_state.level = 1 + st.session_state.app_state.experience // 100
@@ -613,13 +782,14 @@ def run_ad_hoc_llm(provider: str, model: str, system_prompt: str, user_prompt: s
         temperature=temperature,
         system_prompt=system_prompt,
         provider=provider,
+        skills=[],
     )
-    # For ad-hoc, don’t use agent_status
+    # For ad-hoc, don't use agent_status (keep stable)
     return run_agent(dummy, user_prompt)
 
 
 # =========================
-# 6. GAMIFIED STATUS / WOW FEATURES
+# 10) WOW STATUS + HEADER + DASH
 # =========================
 
 def wow_header():
@@ -628,16 +798,17 @@ def wow_header():
     name = theme["name_en"] if lang == "en" else theme["name_zh"]
     st.markdown(
         f"""
-        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;">
+        <div style="display:flex;align-items:flex-end;justify-content:space-between;margin: .6rem 0 1.0rem 0;">
           <div>
-            <h1 style="margin-bottom:0.2rem;">FDA 510(k) Review Studio · Painter Edition</h1>
-            <div style="font-size:0.85rem;opacity:0.85;">
-              Agentic Regulatory Workspace · {name}
+            <h1 style="margin:0;line-height:1.1;">{I18N[lang]["title"]}</h1>
+            <div class="mini-muted" style="margin-top:.25rem;">
+              {I18N[lang]["subtitle"]} · <span class="coral-text">{name}</span>
             </div>
           </div>
-          <div style="text-align:right;font-size:0.8rem;opacity:0.85;">
-            <span class="nordic-badge">510(k) · Agentic AI</span>
+          <div style="text-align:right;">
             <span class="nordic-badge">WOW UI</span>
+            <span class="nordic-badge">agents.yaml</span>
+            <span class="nordic-badge">SKILL.md</span>
           </div>
         </div>
         """,
@@ -662,11 +833,9 @@ def wow_status_bar():
         st.markdown(
             """
             <div style="display:flex;align-items:center;gap:1rem;">
-              <div class="mana-orb">
-                <div class="mana-orb-inner"></div>
-              </div>
+              <div class="mana-orb"><div class="mana-orb-inner"></div></div>
               <div style="flex:1;">
-                <div style="font-size:0.8rem;opacity:0.9;">Regulatory Stress Meter</div>
+                <div class="mini-muted">Regulatory Load Meter</div>
             """,
             unsafe_allow_html=True,
         )
@@ -676,34 +845,36 @@ def wow_status_bar():
 
     unlocked = []
     if app.experience >= 50:
-        unlocked.append("🌸 First Bloom Reviewer (50+ XP)")
+        unlocked.append("First Bloom Reviewer (50+ XP)")
     if app.experience >= 200:
-        unlocked.append("🌺 Seasoned 510(k) Reviewer (200+ XP)")
+        unlocked.append("Seasoned Reviewer (200+ XP)")
     if st.session_state.metrics["total_runs"] >= 10:
-        unlocked.append("🌷 Ten Runs of Tranquility (10+ AI calls)")
+        unlocked.append("Ten Runs of Clarity (10+ AI calls)")
 
     if unlocked:
         st.markdown(
-            "<div class='nordic-card'><strong>Achievement Blossoms</strong><br>" +
-            "<br>".join(unlocked) +
+            "<div class='nordic-card'><strong>Achievements</strong><br>" +
+            "<br>".join([f"• {x}" for x in unlocked]) +
             "</div>",
             unsafe_allow_html=True,
         )
 
 
 def style_jackpot():
-    if st.button("🎰 Style Jackpot"):
+    lang = st.session_state.app_state.language
+    if st.button(f"🎰 {I18N[lang]['jackpot']}"):
         theme = random.choice(PAINTER_THEMES)
         st.session_state.app_state.current_theme_id = theme["id"]
-        st.toast(f"Theme changed to {theme['name_en']} / {theme['name_zh']}")
+        st.toast(f"Theme → {theme['name_en']} / {theme['name_zh']}")
 
 
 def render_agent_status_bar():
-    if not st.session_state.agents:
+    agents = st.session_state.agents
+    if not agents:
         return
     st.markdown("##### 🔄 Agent Status")
-    cols = st.columns(len(st.session_state.agents))
-    for col, agent in zip(cols, st.session_state.agents):
+    cols = st.columns(len(agents))
+    for col, agent in zip(cols, agents):
         status = st.session_state.agent_status.get(agent.id, "idle")
         with col:
             st.markdown(
@@ -711,7 +882,7 @@ def render_agent_status_bar():
                 <div style="font-size:0.8rem;">
                   <span class="status-dot status-dot-{status}"></span>
                   <strong>{agent.name}</strong><br>
-                  <span style="opacity:0.7;font-size:0.7rem;">{status}</span>
+                  <span class="mini-muted">{status}</span>
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -719,801 +890,34 @@ def render_agent_status_bar():
 
 
 # =========================
-# 7. PDF UTILITIES
+# 11) KEYWORD HIGHLIGHT / ORGANIZE
 # =========================
 
-def render_pdf_viewer(uploaded_file):
-    if not uploaded_file:
-        return
-    b64 = base64.b64encode(uploaded_file.getvalue()).decode("utf-8")
-    pdf_display = f'<iframe src="data:application/pdf;base64,{b64}" width="100%" height="600" type="application/pdf"></iframe>'
-    st.markdown(pdf_display, unsafe_allow_html=True)
-
-
-def extract_pdf_pages_text(uploaded_file, selected_pages: List[int]) -> str:
-    if not uploaded_file:
-        return ""
-    reader = PdfReader(uploaded_file)
-    texts = []
-    for p in selected_pages:
-        if 0 <= p < len(reader.pages):
-            try:
-                page_text = reader.pages[p].extract_text() or ""
-            except Exception:
-                page_text = ""
-            texts.append(f"\n\n--- Page {p+1} ---\n{page_text}")
-    return "\n".join(texts)
-
-
-# =========================
-# 8. PIPELINE UI (ORIGINAL FEATURE, IMPROVED)
-# =========================
-
-def pipeline_tab():
-    st.subheader("🔗 Multi-Agent 510(k) Review Pipeline")
-
-    agents = st.session_state.agents
-    if not agents:
-        st.error("No agents loaded from agents.yaml")
-        return
-
-    render_agent_status_bar()
-
-    global_input = st.text_area(
-        "Global Case Input (e.g. device description, indications, test summaries)",
-        height=180,
-        key="pipeline_global_input",
-    )
-
-    st.caption("You can run agents one-by-one, or chain them using **Run Full Pipeline**.")
-    run_all = st.button("🚀 Run Full Pipeline (sequential chaining)", type="primary")
-
-    if run_all:
-        if st.session_state.app_state.mana < 20:
-            st.error("Not enough Mana to start the pipeline (need at least 20).")
-            return
-
-        st.session_state.execution_log.append(
-            {
-                "time": time.strftime("%H:%M:%S"),
-                "type": "info",
-                "msg": "Full pipeline execution started.",
-            }
-        )
-
-        for idx, a in enumerate(agents):
-            provider_key = f"provider_{a.id}"
-            model_key = f"model_{a.id}"
-            temp_key = f"temp_{a.id}"
-            max_tokens_key = f"max_tokens_{a.id}"
-            sys_key = f"system_prompt_{a.id}"
-
-            if provider_key in st.session_state:
-                a.provider = st.session_state[provider_key]
-            if model_key in st.session_state:
-                a.model = st.session_state[model_key]
-            if temp_key in st.session_state:
-                a.temperature = float(st.session_state[temp_key])
-            if max_tokens_key in st.session_state:
-                a.max_tokens = int(st.session_state[max_tokens_key])
-            if sys_key in st.session_state:
-                a.system_prompt = st.session_state[sys_key]
-
-            if idx == 0:
-                step_input = global_input or ""
-            else:
-                prev_agent = agents[idx - 1]
-                prev_id = prev_agent.id
-                prev_output_key = f"output_{prev_id}"
-                if prev_output_key in st.session_state and str(st.session_state[prev_output_key]).strip():
-                    step_input = st.session_state[prev_output_key]
-                else:
-                    step_input = st.session_state.pipeline_results.get(prev_id, "")
-
-            st.session_state.agent_status[a.id] = "running"
-            with st.spinner(f"Running Agent {idx+1}: {a.name}…"):
-                try:
-                    result = run_agent(a, step_input or "")
-                    st.session_state.pipeline_results[a.id] = result
-                    st.session_state[f"output_{a.id}"] = result
-                    st.session_state.execution_log.append(
-                        {
-                            "time": time.strftime("%H:%M:%S"),
-                            "type": "success",
-                            "msg": f"Agent {idx+1} ({a.name}) completed (full pipeline).",
-                        }
-                    )
-                except Exception as e:
-                    st.session_state.agent_status[a.id] = "error"
-                    st.session_state.execution_log.append(
-                        {
-                            "time": time.strftime("%H:%M:%S"),
-                            "type": "error",
-                            "msg": f"Agent {idx+1} ({a.name}) failed during full pipeline: {e}",
-                        }
-                    )
-                    st.error(f"Agent {a.name} failed: {e}")
-                    break
-
-    st.markdown("### 📄 Per-Agent Configuration & Editable Chain")
-
-    prev_agent_id = None
-    for idx, a in enumerate(agents):
-        st.markdown(f"#### Step {idx+1}: {a.name}")
-        st.caption(a.description)
-
-        with st.container():
-            cfg_cols = st.columns([1, 1, 1, 1])
-            with cfg_cols[0]:
-                provider = st.selectbox(
-                    "Provider",
-                    options=list(AI_MODELS.keys()),
-                    index=list(AI_MODELS.keys()).index(a.provider) if a.provider in AI_MODELS else 0,
-                    key=f"provider_{a.id}",
-                )
-            with cfg_cols[1]:
-                model = st.selectbox(
-                    "Model",
-                    options=AI_MODELS[provider],
-                    index=AI_MODELS[provider].index(a.model) if a.model in AI_MODELS[provider] else 0,
-                    key=f"model_{a.id}",
-                )
-            with cfg_cols[2]:
-                temp = st.slider(
-                    "Temperature",
-                    0.0,
-                    1.0,
-                    value=float(a.temperature),
-                    key=f"temp_{a.id}",
-                )
-            with cfg_cols[3]:
-                max_tokens = st.number_input(
-                    "Max Tokens",
-                    min_value=256,
-                    max_value=12000,
-                    value=int(a.max_tokens),
-                    step=256,
-                    key=f"max_tokens_{a.id}",
-                )
-
-            a.provider = provider
-            a.model = model
-            a.temperature = temp
-            a.max_tokens = max_tokens
-
-            a.system_prompt = st.text_area(
-                "System Prompt (可編輯，繁體中文/English 混用皆可)",
-                value=a.system_prompt,
-                key=f"system_prompt_{a.id}",
-                height=160,
-            )
-
-            st.markdown("---")
-
-            input_key = f"input_{a.id}"
-            if input_key in st.session_state:
-                default_input = st.session_state[input_key]
-            else:
-                if idx == 0:
-                    default_input = global_input
-                else:
-                    prev_id = prev_agent_id
-                    prev_output_key = f"output_{prev_id}"
-                    if prev_output_key in st.session_state and str(st.session_state[prev_output_key]).strip():
-                        default_input = st.session_state[prev_output_key]
-                    else:
-                        default_input = st.session_state.pipeline_results.get(prev_id, "")
-
-            input_text = st.text_area(
-                "Input to this agent (editable; can be used for the next agent)",
-                value=default_input,
-                height=180,
-                key=input_key,
-            )
-
-            run_step = st.button(f"▶️ Run only this step: {a.name}", key=f"run_step_{a.id}")
-
-            if run_step:
-                if st.session_state.app_state.mana < 20:
-                    st.error("Not enough Mana to run this agent (need at least 20).")
-                else:
-                    st.session_state.agent_status[a.id] = "running"
-                    with st.spinner(f"Running {a.name}…"):
-                        try:
-                            result = run_agent(a, input_text or "")
-                            st.session_state.pipeline_results[a.id] = result
-                            st.session_state[f"output_{a.id}"] = result
-                            st.session_state.execution_log.append(
-                                {
-                                    "time": time.strftime("%H:%M:%S"),
-                                    "type": "success",
-                                    "msg": f"Agent {idx+1} ({a.name}) completed (single step).",
-                                }
-                            )
-                        except Exception as e:
-                            st.session_state.agent_status[a.id] = "error"
-                            st.session_state.execution_log.append(
-                                {
-                                    "time": time.strftime("%H:%M:%S"),
-                                    "type": "error",
-                                    "msg": f"Agent {idx+1} ({a.name}) failed (single step): {e}",
-                                }
-                            )
-                            st.error(f"Agent {a.name} failed: {e}")
-
-            if a.id in st.session_state.pipeline_results:
-                st.markdown("**Output of this agent**")
-
-                view_mode = st.session_state.pipeline_view_modes.get(a.id, "Edit (Text)")
-                view_mode = st.radio(
-                    "View mode",
-                    options=["Edit (Text)", "Preview (Markdown)"],
-                    index=0 if view_mode == "Edit (Text)" else 1,
-                    horizontal=True,
-                    key=f"view_{a.id}",
-                )
-                st.session_state.pipeline_view_modes[a.id] = view_mode
-
-                output_key = f"output_{a.id}"
-                if output_key not in st.session_state:
-                    st.session_state[output_key] = st.session_state.pipeline_results[a.id]
-
-                if view_mode == "Edit (Text)":
-                    edited_output = st.text_area(
-                        "Editable Output (used as potential input for next step)",
-                        value=st.session_state[output_key],
-                        height=220,
-                        key=output_key,
-                    )
-                    st.session_state.pipeline_results[a.id] = edited_output
-                else:
-                    st.markdown(
-                        st.session_state.pipeline_results[a.id],
-                        help="Markdown preview of the agent output.",
-                    )
-
-                st.info(
-                    "Next agent’s default input comes from the latest version of this output, "
-                    "unless you manually override it."
-                )
-
-        prev_agent_id = a.id
-
-
-# =========================
-# 9. 510(k) SUMMARY ANALYSIS
-# =========================
-
-def summary_tab():
-    st.subheader("📑 510(k) Summary Analysis")
-
-    col_in, col_cfg = st.columns([2, 1])
-
-    with col_in:
-        st.markdown("**1. Input 510(k) Summary (text/markdown 或 PDF)**")
-        uploaded = st.file_uploader("Upload 510(k) summary (PDF)", type=["pdf"], key="summary_pdf")
-        summary_text = st.text_area(
-            "Or paste 510(k) summary (text / markdown)",
-            height=260,
-            key="summary_text",
-        )
-
-        if uploaded and not summary_text.strip():
-            reader = PdfReader(uploaded)
-            text_pages = []
-            for i, page in enumerate(reader.pages):
-                try:
-                    t = page.extract_text() or ""
-                except Exception:
-                    t = ""
-                text_pages.append(f"\n\n--- Page {i+1} ---\n{t}")
-            summary_text = "\n".join(text_pages)
-
-        st.markdown("**2. Preview (optional)**")
-        if uploaded:
-            with st.expander("Preview PDF"):
-                render_pdf_viewer(uploaded)
-
-    with col_cfg:
-        st.markdown("**Model & Prompt Settings**")
-        provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="summary_provider")
-        model = st.selectbox("Model", AI_MODELS[provider], key="summary_model")
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, key="summary_temp")
-        max_tokens = st.number_input(
-            "Max Tokens",
-            min_value=512,
-            max_value=12000,
-            value=4000,
-            step=256,
-            key="summary_max_tokens",
-        )
-        default_prompt = (
-            "You are an FDA 510(k) reviewer.\n"
-            "Create a comprehensive, well-structured Markdown summary of the provided 510(k) summary.\n"
-            "- Length: approximately 2000–3000 words.\n"
-            "- Organize into clear sections: Device Overview, Intended Use, Indications for Use, "
-            "Technological Characteristics, Performance Testing, Biocompatibility, Sterilization, "
-            "Shelf Life, Substantial Equivalence, and Regulatory Notes.\n"
-            f"- Highlight 20–40 critical keywords by wrapping them in "
-            f"<span style='color:{CORAL_COLOR};font-weight:600;'>keyword</span>.\n"
-            "- Use tables where helpful. Do not invent data; only reorganize and clarify.\n"
-        )
-        user_prompt = st.text_area(
-            "Analysis Prompt (customizable)",
-            value=default_prompt,
-            height=220,
-            key="summary_prompt",
-        )
-
-        run_btn = st.button("🧠 Analyze 510(k) Summary", type="primary")
-
-    st.markdown("---")
-    st.markdown("### 📘 AI-Generated Summary")
-
-    if run_btn:
-        if not summary_text.strip():
-            st.error("Please provide summary text or upload a PDF.")
-            return
-        with st.spinner("Analyzing 510(k) summary…"):
-            try:
-                out = run_ad_hoc_llm(
-                    provider=provider,
-                    model=model,
-                    system_prompt=user_prompt,
-                    user_prompt=summary_text,
-                    max_tokens=int(max_tokens),
-                    temperature=float(temperature),
-                )
-                st.markdown(out, unsafe_allow_html=True)
-            except Exception as e:
-                st.error(f"Summary analysis failed: {e}")
-
-
-# =========================
-# 10. REVIEW GUIDANCE BUILDER
-# =========================
-
-def guidance_tab():
-    st.subheader("📘 Review Guidance Builder")
-
-    col_in, col_cfg = st.columns([2, 1])
-
-    with col_in:
-        st.markdown("**1. Input Review Guidance (PDF / text / markdown)**")
-        g_pdf = st.file_uploader("Upload review guidance (PDF)", type=["pdf"], key="guidance_pdf")
-        g_text = st.text_area(
-            "Or paste review guidance text / markdown",
-            height=260,
-            key="guidance_text",
-        )
-
-        if g_pdf and not g_text.strip():
-            reader = PdfReader(g_pdf)
-            text_pages = []
-            for i, page in enumerate(reader.pages):
-                try:
-                    t = page.extract_text() or ""
-                except Exception:
-                    t = ""
-                text_pages.append(f"\n\n--- Page {i+1} ---\n{t}")
-            g_text = "\n".join(text_pages)
-
-        with st.expander("Preview PDF (optional)"):
-            if g_pdf:
-                render_pdf_viewer(g_pdf)
-            else:
-                st.info("Upload a PDF to preview.")
-
-        st.markdown("**2. Reviewer Instructions (optional)**")
-        instructions = st.text_area(
-            "Special reviewer instructions (e.g., focus on software validation, cybersecurity, pediatric use)",
-            height=160,
-            key="guidance_instructions",
-        )
-
-    with col_cfg:
-        st.markdown("**Model & Prompt Settings**")
-        provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="guidance_provider")
-        model = st.selectbox("Model", AI_MODELS[provider], key="guidance_model")
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.25, key="guidance_temp")
-        max_tokens = st.number_input(
-            "Max Tokens",
-            min_value=512,
-            max_value=12000,
-            value=5000,
-            step=256,
-            key="guidance_max_tokens",
-        )
-
-        default_prompt = (
-            "You are creating an FDA 510(k) review guideline for reviewers.\n"
-            "Based on the supplied guidance text and optional reviewer instructions, produce:\n"
-            "1) A concise narrative guideline explaining how to review this type of device, and\n"
-            "2) A detailed checklist (Markdown) that a reviewer can use during 510(k) review.\n"
-            "Checklist must include sections such as: Administrative, Indications/IFU, Device Description, "
-            "Risk Management, Bench Testing, Biocompatibility, Sterilization, EMC/Electrical Safety, "
-            "Software/Cybersecurity (when applicable), Labeling, and Summary of SE.\n"
-            "For each checklist item, include columns: Item, Question, Evidence to Confirm, Pass/Fail/NA.\n"
-        )
-        sys_prompt = st.text_area(
-            "Guideline Prompt (customizable)",
-            value=default_prompt,
-            height=220,
-            key="guidance_prompt",
-        )
-
-        run_btn = st.button("📋 Generate Review Guideline + Checklist", type="primary")
-
-    st.markdown("---")
-    st.markdown("### 📑 Generated Guideline & Checklist")
-
-    if run_btn:
-        if not g_text.strip():
-            st.error("Please provide review guidance text or upload a PDF.")
-            return
-        combined = f"=== REVIEW GUIDANCE ===\n{g_text}\n\n=== REVIEWER INSTRUCTIONS ===\n{instructions}"
-        with st.spinner("Building guideline and checklist…"):
-            try:
-                out = run_ad_hoc_llm(
-                    provider=provider,
-                    model=model,
-                    system_prompt=sys_prompt,
-                    user_prompt=combined,
-                    max_tokens=int(max_tokens),
-                    temperature=float(temperature),
-                )
-                st.markdown(out)
-            except Exception as e:
-                st.error(f"Guideline generation failed: {e}")
-
-
-# =========================
-# 11. SUBMISSION OCR & AGENTS
-# =========================
-
-def ocr_agents_tab():
-    st.subheader("📂 Submission Material · PDF Viewer, OCR/Text & Agents")
-
-    col_left, col_right = st.columns([2, 1])
-
-    with col_left:
-        st.markdown("**1. Upload Submission PDF & Select Pages**")
-        sub_pdf = st.file_uploader("Upload 510(k) submission (PDF)", type=["pdf"], key="sub_pdf")
-        if sub_pdf:
-            reader = PdfReader(sub_pdf)
-            num_pages = len(reader.pages)
-            page_idx = list(range(num_pages))
-            selected = st.multiselect(
-                "Select pages for OCR/text extraction",
-                options=page_idx,
-                default=page_idx[: min(5, num_pages)],
-                format_func=lambda i: f"Page {i+1}",
-                key="sub_pages",
-            )
-            st.markdown("**PDF Preview**")
-            render_pdf_viewer(sub_pdf)
-        else:
-            selected = []
-
-        st.markdown("**2. OCR/Text Extraction Settings**")
-        ocr_lang = st.selectbox(
-            "Language for OCR/Text focus",
-            options=["English", "繁體中文 / Traditional Chinese"],
-            key="ocr_lang",
-        )
-        extract_btn = st.button("🔍 Extract Text from Selected Pages")
-
-        if extract_btn:
-            if not sub_pdf or not selected:
-                st.error("Upload a PDF and select at least one page.")
-            else:
-                text = extract_pdf_pages_text(sub_pdf, selected)
-                if not text.strip():
-                    st.warning("No text extracted. (If this is image-only PDF, you may need true OCR.)")
-                st.session_state.ocr_text = text
-
-        st.markdown("**3. OCR/Text Document Editor**")
-        view_mode = st.radio(
-            "View mode",
-            options=["Edit (Markdown/Text)", "Preview (Markdown)"],
-            horizontal=True,
-            key="ocr_view_mode",
-        )
-        if view_mode == "Edit (Markdown/Text)":
-            txt = st.text_area(
-                "OCR / extracted document (you can edit freely)",
-                value=st.session_state.ocr_text,
-                height=320,
-                key="ocr_text_area",
-            )
-            st.session_state.ocr_text = txt
-        else:
-            st.markdown(st.session_state.ocr_text or "_No OCR text yet_", unsafe_allow_html=True)
-
-    with col_right:
-        st.markdown("**4. Auto Summary of OCR Document (2000–3000 words)**")
-        provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="ocr_summary_provider")
-        model = st.selectbox("Model", AI_MODELS[provider], key="ocr_summary_model")
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, key="ocr_summary_temp")
-        max_tokens = st.number_input(
-            "Max Tokens",
-            min_value=1024,
-            max_value=12000,
-            value=6000,
-            step=256,
-            key="ocr_summary_max_tokens",
-        )
-        default_prompt = (
-            "You are an FDA 510(k) reviewer.\n"
-            "Create a comprehensive Markdown summary of the provided OCR/extracted submission content.\n"
-            "Length: 2000–3000 words. Use headings, bullet points, and tables.\n"
-            f"Highlight important regulatory keywords by wrapping them in "
-            f"<span style='color:{CORAL_COLOR};font-weight:600;'>keyword</span>.\n"
-            "Focus on: device description, intended use, indications, technological characteristics, "
-            "bench/animal/clinical testing, risk management, comparison to predicate, labeling, and any gaps.\n"
-        )
-        summary_prompt = st.text_area(
-            "Summary Prompt (customizable)",
-            value=default_prompt,
-            height=250,
-            key="ocr_summary_prompt",
-        )
-        run_summary = st.button("🧾 Generate 2000–3000 word summary")
-
-    st.markdown("---")
-    st.markdown("### 📄 OCR-Based Summary")
-
-    if run_summary:
-        if not st.session_state.ocr_text.strip():
-            st.error("No OCR/extracted text available. Please upload PDF and run extraction first.")
-        else:
-            with st.spinner("Summarizing OCR document…"):
-                try:
-                    out = run_ad_hoc_llm(
-                        provider=provider,
-                        model=model,
-                        system_prompt=summary_prompt,
-                        user_prompt=st.session_state.ocr_text,
-                        max_tokens=int(max_tokens),
-                        temperature=float(temperature),
-                    )
-                    st.markdown(out, unsafe_allow_html=True)
-                except Exception as e:
-                    st.error(f"OCR summary failed: {e}")
-
-    st.markdown("---")
-    st.markdown("### 🤖 Keep Prompting on OCR Document / Run Agents")
-
-    col_chat, col_agents = st.columns(2)
-
-    with col_chat:
-        st.markdown("**Ad-hoc Q&A on OCR Document**")
-        chat_provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="ocr_chat_provider")
-        chat_model = st.selectbox("Model", AI_MODELS[chat_provider], key="ocr_chat_model")
-        chat_temp = st.slider("Temperature", 0.0, 1.0, 0.3, key="ocr_chat_temp")
-        chat_max_tokens = st.number_input(
-            "Max Tokens",
-            min_value=512,
-            max_value=12000,
-            value=4000,
-            step=256,
-            key="ocr_chat_max",
-        )
-        chat_prompt = st.text_area(
-            "Enter your question/instructions about the OCR document",
-            height=160,
-            key="ocr_chat_prompt",
-        )
-        run_chat = st.button("💬 Ask AI about OCR document")
-
-        if run_chat:
-            if not st.session_state.ocr_text.strip():
-                st.error("No OCR text available.")
-            else:
-                combined = f"=== OCR DOCUMENT ===\n{st.session_state.ocr_text}\n\n=== REVIEWER QUESTION ===\n{chat_prompt}"
-                with st.spinner("Answering based on OCR document…"):
-                    try:
-                        out = run_ad_hoc_llm(
-                            provider=chat_provider,
-                            model=chat_model,
-                            system_prompt="You are an FDA 510(k) review assistant. Answer only from the OCR document.",
-                            user_prompt=combined,
-                            max_tokens=int(chat_max_tokens),
-                            temperature=float(chat_temp),
-                        )
-                        st.markdown(out)
-                    except Exception as e:
-                        st.error(f"OCR chat failed: {e}")
-
-    with col_agents:
-        st.markdown("**Run Agent from agents.yaml on OCR Document**")
-        agents = st.session_state.agents
-        if not agents:
-            st.info("No agents defined in agents.yaml.")
-        else:
-            selected_agent_name = st.selectbox(
-                "Select agent",
-                options=[a.name for a in agents],
-                key="ocr_agent_select",
-            )
-            agent = next(a for a in agents if a.name == selected_agent_name)
-
-            provider_override = st.selectbox(
-                "Override provider (optional)",
-                options=["(use agent config)"] + list(AI_MODELS.keys()),
-                key="ocr_agent_provider_override",
-            )
-            model_override = None
-            if provider_override != "(use agent config)":
-                model_override = st.selectbox(
-                    "Override model",
-                    options=AI_MODELS[provider_override],
-                    key="ocr_agent_model_override",
-                )
-
-            max_tokens_override = st.number_input(
-                "Max Tokens (override)",
-                min_value=512,
-                max_value=12000,
-                value=int(agent.max_tokens),
-                step=256,
-                key="ocr_agent_max_tokens_override",
-            )
-            temp_override = st.slider(
-                "Temperature (override)",
-                0.0,
-                1.0,
-                value=float(agent.temperature),
-                key="ocr_agent_temp_override",
-            )
-            sys_prompt_override = st.text_area(
-                "System Prompt (override/append)",
-                value=agent.system_prompt,
-                height=160,
-                key="ocr_agent_sys_override",
-            )
-            run_agent_btn = st.button("🤖 Run selected agent on OCR document")
-
-            if run_agent_btn:
-                if not st.session_state.ocr_text.strip():
-                    st.error("No OCR text available.")
-                else:
-                    # Clone agent with overrides
-                    custom_agent = AgentConfig(
-                        id=agent.id + "_ocr",
-                        name=agent.name + " (OCR Run)",
-                        description=agent.description,
-                        model=model_override or agent.model,
-                        max_tokens=int(max_tokens_override),
-                        temperature=float(temp_override),
-                        system_prompt=sys_prompt_override,
-                        provider=(agent.provider if provider_override == "(use agent config)" else provider_override),
-                    )
-                    with st.spinner(f"Running agent '{agent.name}' on OCR document…"):
-                        try:
-                            out = run_agent(custom_agent, st.session_state.ocr_text)
-                            st.markdown(out)
-                        except Exception as e:
-                            st.error(f"OCR agent run failed: {e}")
-
-
-# =========================
-# 12. 510(k) REVIEW REPORT GENERATOR
-# =========================
-
-def review_report_tab():
-    st.subheader("📝 510(k) Review Report Composer")
-
-    col_in, col_cfg = st.columns([2, 1])
-
-    with col_in:
-        st.markdown("**1. Review Report Instructions**")
-        report_instr = st.text_area(
-            "Describe how you want the review report structured "
-            "(e.g., include benefit-risk, gap analysis vs guidance, decision rationale, etc.)",
-            height=200,
-            key="report_instr",
-        )
-
-        st.markdown("**2. Raw Review Materials**")
-        raw_file = st.file_uploader(
-            "Upload raw review materials (PDF / TXT / MD, optional)",
-            type=["pdf", "txt", "md", "markdown"],
-            key="report_raw_file",
-        )
-        raw_text = st.text_area(
-            "Or paste raw review materials (e.g. review notes, AI outputs, test summaries)",
-            height=260,
-            key="report_raw_text",
-        )
-
-        if raw_file and not raw_text.strip():
-            if raw_file.type == "application/pdf" or raw_file.name.lower().endswith(".pdf"):
-                reader = PdfReader(raw_file)
-                text_pages = []
-                for i, page in enumerate(reader.pages):
-                    try:
-                        t = page.extract_text() or ""
-                    except Exception:
-                        t = ""
-                    text_pages.append(f"\n\n--- Page {i+1} ---\n{t}")
-                raw_text = "\n".join(text_pages)
-            else:
-                raw_text = raw_file.getvalue().decode("utf-8", errors="ignore")
-
-    with col_cfg:
-        st.markdown("**Model & Prompt Settings**")
-        provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="report_provider")
-        model = st.selectbox("Model", AI_MODELS[provider], key="report_model")
-        temperature = st.slider("Temperature", 0.0, 1.0, 0.3, key="report_temp")
-        max_tokens = st.number_input(
-            "Max Tokens",
-            min_value=2000,
-            max_value=12000,
-            value=8000,
-            step=256,
-            key="report_max_tokens",
-        )
-        default_prompt = (
-            "You are writing a formal FDA 510(k) review report based on:\n"
-            "1) Reviewer instructions, and\n"
-            "2) Raw review materials.\n"
-            "Produce a comprehensive Markdown report of about 2000–3000 words with:\n"
-            "- Executive Summary\n"
-            "- Device Description & Indications for Use\n"
-            "- Regulatory Background (predicate, product code, classification)\n"
-            "- Summary of Submitted Testing (bench, biocompatibility, software, EMC/electrical, etc.)\n"
-            "- Risk/Benefit and SE Discussion\n"
-            "- Issues/Deficiencies (tables) and recommendations\n"
-            "- Conclusion and Suggested Decision.\n"
-            "Use tables for: testing overview, comparison to predicate, and deficiency tracking.\n"
-            f"Highlight key regulatory keywords in <span style='color:{CORAL_COLOR};font-weight:600;'>coral</span>.\n"
-        )
-        sys_prompt = st.text_area(
-            "Report Prompt (customizable)",
-            value=default_prompt,
-            height=260,
-            key="report_prompt",
-        )
-        run_btn = st.button("📄 Generate 510(k) Review Report", type="primary")
-
-    st.markdown("---")
-    st.markdown("### 📜 Generated Review Report")
-
-    if run_btn:
-        if not raw_text.strip():
-            st.error("Provide raw review materials (upload or paste).")
-            return
-        combined = (
-            f"=== REVIEW REPORT INSTRUCTIONS ===\n{report_instr}\n\n"
-            f"=== RAW REVIEW MATERIALS ===\n{raw_text}"
-        )
-        with st.spinner("Generating 510(k) review report…"):
-            try:
-                out = run_ad_hoc_llm(
-                    provider=provider,
-                    model=model,
-                    system_prompt=sys_prompt,
-                    user_prompt=combined,
-                    max_tokens=int(max_tokens),
-                    temperature=float(temperature),
-                )
-                st.markdown(out, unsafe_allow_html=True)
-            except Exception as e:
-                st.error(f"Review report generation failed: {e}")
-
-
-# =========================
-# 13. NOTE KEEPER + AI MAGICS
-# =========================
-
-def parse_keyword_color_pairs(keyword_spec: str):
+def parse_keywords_csv(s: str) -> List[str]:
+    if not (s or "").strip():
+        return []
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def highlight_keywords_coral(md: str, keywords: List[str]) -> str:
+    if not md.strip() or not keywords:
+        return md
+    out = md
+    # naive (but predictable) highlighting; advanced users can disable by clearing keywords
+    for kw in sorted(set(keywords), key=len, reverse=True):
+        if not kw:
+            continue
+        out = out.replace(kw, f"<span style='color:{CORAL_COLOR};font-weight:650;'>{kw}</span>")
+    return out
+
+
+def parse_keyword_color_pairs(keyword_spec: str) -> List[Tuple[str, str]]:
     """
     Format: 'keyword1#FF0000, keyword2#00FF00, keyword3'
     If color omitted, coral is used.
     """
     pairs = []
-    for part in keyword_spec.split(","):
+    for part in (keyword_spec or "").split(","):
         part = part.strip()
         if not part:
             continue
@@ -1529,7 +933,7 @@ def parse_keyword_color_pairs(keyword_spec: str):
 
 
 def highlight_keywords_colored(text: str, keyword_spec: str) -> str:
-    if not keyword_spec.strip():
+    if not (keyword_spec or "").strip():
         return text
     pairs = parse_keyword_color_pairs(keyword_spec)
     highlighted = text
@@ -1538,19 +942,619 @@ def highlight_keywords_colored(text: str, keyword_spec: str) -> str:
             continue
         highlighted = highlighted.replace(
             kw,
-            f"<span style='color:{color};font-weight:600;'>{kw}</span>",
+            f"<span style='color:{color};font-weight:650;'>{kw}</span>",
         )
     return highlighted
 
 
+# =========================
+# 12) OCR PIPELINE (Trim + OCR + Transform)
+# =========================
+
+def gemini_vision_ocr_pdf_pages_to_markdown(
+    pdf_bytes: bytes,
+    pages_0_based: List[int],
+    model: str,
+    api_key: str,
+    language_hint: str = "English",
+    max_tokens: int = 6000,
+    temperature: float = 0.1,
+) -> str:
+    if convert_from_bytes is None or Image is None:
+        raise RuntimeError("pdf2image/Pillow not installed. Add to requirements.txt for vision OCR.")
+
+    genai.configure(api_key=api_key)
+    m = genai.GenerativeModel(model_name=model)
+
+    prompt = (
+        "You are a high-fidelity OCR engine.\n"
+        "Task: Convert the page image into clean Markdown that preserves tables, headings, bullets.\n"
+        "Rules:\n"
+        "- Do not invent content.\n"
+        "- Keep numbers, units, and table alignment carefully.\n"
+        f"- Language hint: {language_hint}\n"
+        "- Output only Markdown.\n"
+    )
+
+    # convert only selected pages: easiest is to trim first, then convert all
+    trimmed_bytes = pdf_bytes_trim_pages(pdf_bytes, pages_0_based)
+    images = convert_from_bytes(trimmed_bytes, dpi=220)  # higher dpi for better OCR
+
+    md_pages = []
+    for i, img in enumerate(images, start=1):
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        data = buf.getvalue()
+
+        def _go():
+            return m.generate_content(
+                [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/png", "data": data}},
+                ],
+                generation_config={"temperature": float(temperature), "max_output_tokens": int(max_tokens)},
+            )
+
+        resp = retry_with_backoff(_go)
+        md = getattr(resp, "text", "") or ""
+        md_pages.append(f"\n\n--- OCR Page {i} ---\n\n{md}")
+
+    return "\n".join(md_pages).strip()
+
+
+def local_tesseract_ocr_pdf_pages(pdf_bytes: bytes, pages_0_based: List[int], lang_code: str = "eng") -> str:
+    if pytesseract is None or convert_from_bytes is None or Image is None:
+        raise RuntimeError("Local OCR requires pytesseract + pdf2image + Pillow + system tesseract.")
+    trimmed_bytes = pdf_bytes_trim_pages(pdf_bytes, pages_0_based)
+    images = convert_from_bytes(trimmed_bytes, dpi=250)
+
+    texts = []
+    for i, img in enumerate(images, start=1):
+        text = pytesseract.image_to_string(img, lang=lang_code)  # type: ignore
+        texts.append(f"\n\n--- OCR Page {i} ---\n{text}")
+    return "\n".join(texts).strip()
+
+
+def llm_cleanup_to_markdown(provider: str, model: str, raw_text: str, keywords: List[str]) -> str:
+    sys_prompt = (
+        "You are a document transformation engine.\n"
+        "Convert the provided raw OCR/text into well-structured Markdown.\n"
+        "- Use headings, bullets, and tables where appropriate.\n"
+        "- Do not invent content.\n"
+        f"- Wrap important keywords in <span style='color:{CORAL_COLOR};font-weight:650;'>keyword</span>.\n"
+        f"Suggested keywords: {', '.join(keywords[:50]) if keywords else 'N/A'}\n"
+        "Output only Markdown."
+    )
+    out = run_ad_hoc_llm(
+        provider=provider,
+        model=model,
+        system_prompt=sys_prompt,
+        user_prompt=raw_text,
+        max_tokens=DEFAULT_MAX_TOKENS,
+        temperature=0.2,
+    )
+    return out
+
+
+# =========================
+# 13) TAB: DOCUMENT WORKSPACE (Trim/OCR/Transform)
+# =========================
+
+def document_workspace_tab():
+    st.subheader("🧠 Document Workspace · Trim + OCR + Organize Markdown")
+
+    left, right = st.columns([2, 1])
+
+    with left:
+        st.markdown("**1) Upload PDF / Paste text**")
+        up = st.file_uploader("Upload PDF", type=["pdf"], key="dw_pdf")
+        pasted = st.text_area("Or paste text/markdown", height=180, key="dw_paste")
+
+        if up is not None:
+            st.session_state.uploaded_pdf_bytes = up.getvalue()
+
+        with st.expander("Preview PDF"):
+            if up is not None:
+                render_pdf_viewer(up)
+            else:
+                st.info("Upload a PDF to preview.")
+
+        st.markdown("---")
+        st.markdown("**2) Trim + OCR**")
+
+        pages_spec = st.text_input(
+            "Page ranges (1-based): e.g. 1-5, 10, 15-20",
+            value="1-3",
+            key="dw_pages_spec",
+        )
+
+        ocr_mode = st.selectbox(
+            "OCR mode",
+            options=[
+                "Text Extract (fast, digital PDFs)",
+                "Local OCR (Tesseract)",
+                "Vision OCR (Gemini)",
+                "Hybrid (Local OCR → LLM cleanup)",
+            ],
+            key="dw_ocr_mode",
+        )
+
+        ocr_lang = st.selectbox(
+            "OCR language hint",
+            options=["English", "繁體中文 / Traditional Chinese"],
+            key="dw_ocr_lang",
+        )
+
+        kw = st.text_input(
+            "Keywords to highlight (comma-separated)",
+            value=st.session_state.doc_workspace.get("keywords", ""),
+            key="dw_keywords",
+        )
+        st.session_state.doc_workspace["keywords"] = kw
+
+        run_ocr = st.button("✨ Run Trim + OCR", type="primary", key="dw_run_ocr")
+
+        if run_ocr:
+            pdf_bytes = st.session_state.uploaded_pdf_bytes
+            if not pdf_bytes and not pasted.strip():
+                st.error("Please upload a PDF or paste text.")
+            else:
+                keywords = parse_keywords_csv(kw)
+                if pdf_bytes:
+                    reader = PdfReader(BytesIO(pdf_bytes))
+                    pages = parse_page_ranges(pages_spec, len(reader.pages))
+                    if not pages:
+                        st.error("No valid pages selected. Please check your page range input.")
+                    else:
+                        try:
+                            if ocr_mode == "Text Extract (fast, digital PDFs)":
+                                # use extract_text on selected pages
+                                tmp_up = BytesIO(pdf_bytes)
+                                tmp_reader = PdfReader(tmp_up)
+                                parts = []
+                                for p in pages:
+                                    try:
+                                        t = tmp_reader.pages[p].extract_text() or ""
+                                    except Exception:
+                                        t = ""
+                                    parts.append(f"\n\n--- Page {p+1} ---\n{t}")
+                                raw_text = "\n".join(parts).strip()
+
+                                st.session_state.doc_workspace["raw_text"] = raw_text
+                                # organize to markdown via LLM (optional) or simple highlight
+                                if raw_text.strip():
+                                    # quick transform: treat as markdown-ish, just highlight keywords
+                                    md = highlight_keywords_coral(raw_text, keywords)
+                                    st.session_state.doc_workspace["organized_md"] = md
+                                    log_event("success", "Text extracted and keyword-highlighted.")
+                                else:
+                                    st.warning("No text extracted. Use OCR modes for image PDFs.")
+
+                            elif ocr_mode == "Local OCR (Tesseract)":
+                                lang_code = "eng"
+                                if "繁體" in ocr_lang:
+                                    # best-effort: 'chi_tra' if installed
+                                    lang_code = "chi_tra"
+                                raw_text = local_tesseract_ocr_pdf_pages(pdf_bytes, pages, lang_code=lang_code)
+                                st.session_state.doc_workspace["raw_text"] = raw_text
+                                log_event("success", "Local OCR completed.")
+                                md = llm_cleanup_to_markdown(
+                                    provider="gemini" if get_api_key("gemini") else "openai",
+                                    model="gemini-2.5-flash" if get_api_key("gemini") else "gpt-4o-mini",
+                                    raw_text=raw_text,
+                                    keywords=keywords,
+                                )
+                                st.session_state.doc_workspace["organized_md"] = md
+                                log_event("success", "LLM Markdown cleanup completed.")
+
+                            elif ocr_mode == "Vision OCR (Gemini)":
+                                api_key = get_api_key("gemini")
+                                if not api_key:
+                                    raise RuntimeError("Gemini API key required for Vision OCR.")
+                                model = st.session_state.get("dw_vision_model", "gemini-2.5-flash")
+                                md = gemini_vision_ocr_pdf_pages_to_markdown(
+                                    pdf_bytes=pdf_bytes,
+                                    pages_0_based=pages,
+                                    model=model,
+                                    api_key=api_key,
+                                    language_hint=ocr_lang,
+                                    max_tokens=6000,
+                                    temperature=0.1,
+                                )
+                                st.session_state.doc_workspace["raw_text"] = md
+                                # already markdown; apply coral highlight post-pass
+                                st.session_state.doc_workspace["organized_md"] = highlight_keywords_coral(md, keywords)
+                                log_event("success", "Gemini Vision OCR completed.")
+
+                            else:  # Hybrid
+                                lang_code = "eng"
+                                if "繁體" in ocr_lang:
+                                    lang_code = "chi_tra"
+                                raw_text = local_tesseract_ocr_pdf_pages(pdf_bytes, pages, lang_code=lang_code)
+                                st.session_state.doc_workspace["raw_text"] = raw_text
+                                log_event("success", "Hybrid: local OCR completed.")
+                                md = llm_cleanup_to_markdown(
+                                    provider="gemini" if get_api_key("gemini") else "openai",
+                                    model="gemini-2.5-flash" if get_api_key("gemini") else "gpt-4o-mini",
+                                    raw_text=raw_text,
+                                    keywords=keywords,
+                                )
+                                st.session_state.doc_workspace["organized_md"] = md
+                                log_event("success", "Hybrid: LLM cleanup to Markdown completed.")
+
+                        except Exception as e:
+                            st.session_state.metrics["last_error"] = str(e)
+                            log_event("error", f"Trim/OCR failed: {e}")
+                            st.error(f"OCR pipeline failed: {e}")
+                else:
+                    # no pdf; just transform pasted into organized markdown + coral keywords
+                    st.session_state.doc_workspace["raw_text"] = pasted
+                    keywords = parse_keywords_csv(kw)
+                    md = highlight_keywords_coral(pasted, keywords)
+                    st.session_state.doc_workspace["organized_md"] = md
+                    log_event("success", "Pasted text loaded and keyword-highlighted.")
+
+    with right:
+        st.markdown("**Gemini Vision OCR model**")
+        st.selectbox(
+            "Model",
+            options=AI_MODELS["gemini"],
+            index=0,
+            key="dw_vision_model",
+            help="Used only for Vision OCR mode.",
+        )
+
+        st.markdown("---")
+        st.markdown("**3) Organized Markdown Editor**")
+        view = st.radio(
+            "View",
+            options=["Edit (Markdown/Text)", "Preview (Markdown)"],
+            horizontal=True,
+            key="dw_view",
+        )
+        if view == "Edit (Markdown/Text)":
+            md = st.text_area(
+                "Organized Markdown (editable)",
+                value=st.session_state.doc_workspace.get("organized_md", ""),
+                height=520,
+                key="dw_md_editor",
+            )
+            st.session_state.doc_workspace["organized_md"] = md
+        else:
+            st.markdown(st.session_state.doc_workspace.get("organized_md", "") or "_No organized markdown yet._", unsafe_allow_html=True)
+
+        st.download_button(
+            "⬇️ Download Organized Markdown",
+            data=(st.session_state.doc_workspace.get("organized_md", "") or "").encode("utf-8"),
+            file_name="organized.md",
+            mime="text/markdown",
+        )
+
+
+# =========================
+# 14) TAB: MULTI-AGENT PIPELINE (editable chain)
+# =========================
+
+def pipeline_tab():
+    st.subheader("🔗 Multi-Agent Pipeline · Editable Inputs/Outputs · Step-by-Step or Full Chain")
+
+    agents = st.session_state.agents
+    if not agents:
+        st.error("No agents loaded from agents.yaml")
+        return
+
+    render_agent_status_bar()
+
+    st.markdown("**Global Input** (defaults to Organized Markdown from Document Workspace if available)")
+    default_global = st.session_state.doc_workspace.get("organized_md", "") or ""
+    global_input = st.text_area(
+        "Global Case Input",
+        height=180,
+        value=default_global,
+        key="pipeline_global_input",
+    )
+
+    run_all = st.button("🚀 Run Full Pipeline (sequential chaining)", type="primary", key="pipeline_run_all")
+
+    if run_all:
+        if st.session_state.app_state.mana < 20:
+            st.error("Not enough Mana to start the pipeline (need at least 20).")
+            return
+
+        log_event("info", "Full pipeline execution started.")
+        step_input = global_input or ""
+
+        for idx, a in enumerate(agents):
+            # apply UI overrides stored in session
+            provider = st.session_state.get(f"provider_{a.id}", a.provider)
+            model = st.session_state.get(f"model_{a.id}", a.model)
+            temp = float(st.session_state.get(f"temp_{a.id}", a.temperature))
+            max_tokens = int(st.session_state.get(f"max_tokens_{a.id}", a.max_tokens))
+            sys_prompt = st.session_state.get(f"system_prompt_{a.id}", a.system_prompt)
+
+            custom = AgentConfig(
+                id=a.id,
+                name=a.name,
+                description=a.description,
+                provider=provider,
+                model=model,
+                temperature=temp,
+                max_tokens=max_tokens,
+                system_prompt=sys_prompt,
+                skills=a.skills,
+            )
+
+            st.session_state.agent_status[a.id] = "running"
+            with st.spinner(f"Running Step {idx+1}: {a.name}…"):
+                try:
+                    result = run_agent(custom, step_input)
+                    st.session_state.pipeline_results[a.id] = result
+                    st.session_state[f"output_{a.id}"] = result
+                    log_event("success", f"Agent {idx+1} ({a.name}) completed (full pipeline).")
+                    step_input = st.session_state[f"output_{a.id}"]
+                except Exception as e:
+                    st.session_state.agent_status[a.id] = "error"
+                    st.session_state.metrics["last_error"] = str(e)
+                    log_event("error", f"Agent {idx+1} ({a.name}) failed: {e}")
+                    st.error(f"Agent {a.name} failed: {e}")
+                    break
+
+    st.markdown("### 🧩 Per-Agent Configuration & Editable Chain")
+    prev_agent_id = None
+
+    for idx, a in enumerate(agents):
+        st.markdown(f"#### Step {idx+1}: {a.name}")
+        if a.description:
+            st.caption(a.description)
+
+        # config row
+        cfg_cols = st.columns([1, 1, 1, 1])
+        with cfg_cols[0]:
+            provider = st.selectbox(
+                "Provider",
+                options=list(AI_MODELS.keys()),
+                index=list(AI_MODELS.keys()).index(a.provider) if a.provider in AI_MODELS else 0,
+                key=f"provider_{a.id}",
+            )
+        with cfg_cols[1]:
+            model = st.selectbox(
+                "Model",
+                options=AI_MODELS[provider],
+                index=AI_MODELS[provider].index(a.model) if a.model in AI_MODELS[provider] else 0,
+                key=f"model_{a.id}",
+            )
+        with cfg_cols[2]:
+            temp = st.slider("Temperature", 0.0, 1.0, float(a.temperature), key=f"temp_{a.id}")
+        with cfg_cols[3]:
+            max_tokens = st.number_input(
+                "Max Tokens",
+                min_value=256,
+                max_value=DEFAULT_MAX_TOKENS,
+                value=int(a.max_tokens) if int(a.max_tokens) <= DEFAULT_MAX_TOKENS else DEFAULT_MAX_TOKENS,
+                step=256,
+                key=f"max_tokens_{a.id}",
+            )
+
+        sys_prompt = st.text_area(
+            "System Prompt (editable; injected with SKILL.md)",
+            value=a.system_prompt,
+            key=f"system_prompt_{a.id}",
+            height=160,
+        )
+
+        # compute default input
+        input_key = f"input_{a.id}"
+        if input_key in st.session_state:
+            default_input = st.session_state[input_key]
+        else:
+            if idx == 0:
+                default_input = global_input
+            else:
+                prev_out_key = f"output_{prev_agent_id}"
+                default_input = st.session_state.get(prev_out_key, st.session_state.pipeline_results.get(prev_agent_id, ""))
+
+        input_text = st.text_area(
+            "Input to this agent (editable; can be used for the next agent)",
+            value=default_input,
+            height=180,
+            key=input_key,
+        )
+
+        run_step = st.button(f"▶️ Run only this step: {a.name}", key=f"run_step_{a.id}")
+
+        if run_step:
+            if st.session_state.app_state.mana < 20:
+                st.error("Not enough Mana to run this agent (need at least 20).")
+            else:
+                st.session_state.agent_status[a.id] = "running"
+                custom = AgentConfig(
+                    id=a.id,
+                    name=a.name,
+                    description=a.description,
+                    provider=provider,
+                    model=model,
+                    temperature=float(temp),
+                    max_tokens=int(max_tokens),
+                    system_prompt=sys_prompt,
+                    skills=a.skills,
+                )
+                with st.spinner(f"Running {a.name}…"):
+                    try:
+                        result = run_agent(custom, input_text or "")
+                        st.session_state.pipeline_results[a.id] = result
+                        st.session_state[f"output_{a.id}"] = result
+                        log_event("success", f"Agent {idx+1} ({a.name}) completed (single step).")
+                    except Exception as e:
+                        st.session_state.agent_status[a.id] = "error"
+                        st.session_state.metrics["last_error"] = str(e)
+                        log_event("error", f"Agent {idx+1} ({a.name}) failed (single step): {e}")
+                        st.error(f"Agent {a.name} failed: {e}")
+
+        # output area
+        if a.id in st.session_state.pipeline_results:
+            st.markdown("**Output of this agent**")
+            view_mode = st.session_state.pipeline_view_modes.get(a.id, "Edit (Text)")
+            view_mode = st.radio(
+                "View mode",
+                options=["Edit (Text)", "Preview (Markdown)"],
+                index=0 if view_mode == "Edit (Text)" else 1,
+                horizontal=True,
+                key=f"view_{a.id}",
+            )
+            st.session_state.pipeline_view_modes[a.id] = view_mode
+
+            output_key = f"output_{a.id}"
+            if output_key not in st.session_state:
+                st.session_state[output_key] = st.session_state.pipeline_results[a.id]
+
+            if view_mode == "Edit (Text)":
+                edited_output = st.text_area(
+                    "Editable Output (used as potential input for next step)",
+                    value=st.session_state[output_key],
+                    height=240,
+                    key=output_key,
+                )
+                st.session_state.pipeline_results[a.id] = edited_output
+            else:
+                st.markdown(st.session_state.pipeline_results[a.id], unsafe_allow_html=True)
+
+            st.info("Next step defaults to the latest edited output above (unless you override the next input manually).")
+
+        st.markdown("---")
+        prev_agent_id = a.id
+
+
+# =========================
+# 15) TAB: TOC PIPELINE (batch summarize first pages)
+# =========================
+
+def summarize_first_page_of_pdf(path: str, provider: str, model: str, max_tokens: int, temperature: float) -> str:
+    with open(path, "rb") as f:
+        pdf_bytes = f.read()
+    reader = PdfReader(BytesIO(pdf_bytes))
+    first_text = ""
+    if len(reader.pages) > 0:
+        try:
+            first_text = reader.pages[0].extract_text() or ""
+        except Exception:
+            first_text = ""
+
+    # If no text, best-effort fallback (no OCR here to keep cost low)
+    if not first_text.strip():
+        first_text = "[No extractable text on first page; consider OCR for this document.]"
+
+    sys_prompt = (
+        "You are building a directory Table-of-Contents for regulatory analysts.\n"
+        "Generate a ~100-word blurb summarizing what this document likely contains, "
+        "based ONLY on the provided first-page text.\n"
+        "Output Markdown only."
+    )
+
+    user_prompt = f"=== FILE ===\n{os.path.basename(path)}\n\n=== FIRST PAGE TEXT ===\n{first_text}"
+    return run_ad_hoc_llm(
+        provider=provider,
+        model=model,
+        system_prompt=sys_prompt,
+        user_prompt=user_prompt,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+
+
+def toc_pipeline_tab():
+    st.subheader("📚 ToC Pipeline · Directory-wide PDF First-Page Summaries")
+
+    col_cfg, col_out = st.columns([1, 2])
+
+    with col_cfg:
+        st.markdown("**Discovery**")
+        root = st.text_input("Root directory to scan", value=".", key="toc_root")
+        pattern = st.text_input("Glob pattern", value="**/*.pdf", key="toc_pattern")
+
+        st.markdown("**Model Settings**")
+        provider = st.selectbox("Provider", list(AI_MODELS.keys()), key="toc_provider")
+        model = st.selectbox("Model", AI_MODELS[provider], key="toc_model")
+        temperature = st.slider("Temperature", 0.0, 1.0, 0.2, key="toc_temp")
+        max_tokens = st.number_input("Max Tokens", min_value=256, max_value=4000, value=600, step=128, key="toc_max")
+
+        concurrency = st.slider("Parallel workers", 1, 8, 4, key="toc_workers")
+        run = st.button("🧭 Build Master ToC.md", type="primary", key="toc_run")
+
+        st.caption("This scans the container filesystem. On Spaces, available files depend on your repo/runtime.")
+
+    with col_out:
+        if run:
+            base = pathlib.Path(root).resolve()
+            files = sorted([str(p) for p in base.glob(pattern)])
+            if not files:
+                st.warning("No PDFs found with that pattern.")
+            else:
+                log_event("info", f"ToC scan found {len(files)} PDFs. Starting summaries…")
+                st.progress(0.0)
+                results = []
+                done = 0
+
+                def worker(path):
+                    try:
+                        blurb = summarize_first_page_of_pdf(path, provider, model, int(max_tokens), float(temperature))
+                        return (path, blurb, None)
+                    except Exception as e:
+                        return (path, "", str(e))
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=int(concurrency)) as ex:
+                    futs = [ex.submit(worker, p) for p in files]
+                    for fut in concurrent.futures.as_completed(futs):
+                        path, blurb, err = fut.result()
+                        done += 1
+                        st.progress(done / max(1, len(files)))
+                        if err:
+                            log_event("error", f"ToC summary failed for {os.path.basename(path)}: {err}")
+                            results.append((path, f"⚠️ Failed: {err}"))
+                        else:
+                            results.append((path, blurb))
+
+                results.sort(key=lambda x: x[0].lower())
+                md = ["# Master ToC\n", f"_Generated at {time.strftime('%Y-%m-%d %H:%M:%S')}_\n"]
+                for path, blurb in results:
+                    rel = os.path.relpath(path, start=str(base))
+                    md.append(f"## {os.path.basename(path)}\n")
+                    md.append(f"- Path: `{rel}`\n")
+                    md.append(blurb.strip() + "\n")
+
+                toc_md = "\n".join(md).strip()
+                st.session_state.toc_md = toc_md
+                safe_write_text("Master_ToC.md", toc_md)
+                log_event("success", "Master_ToC.md generated and saved to disk.")
+
+        st.markdown("**Master ToC (editable)**")
+        view = st.radio("View", ["Edit (Markdown/Text)", "Preview (Markdown)"], horizontal=True, key="toc_view")
+        if view == "Edit (Markdown/Text)":
+            edited = st.text_area("Master_ToC.md", value=st.session_state.toc_md, height=520, key="toc_editor")
+            st.session_state.toc_md = edited
+        else:
+            st.markdown(st.session_state.toc_md or "_No ToC generated yet._", unsafe_allow_html=True)
+
+        st.download_button(
+            "⬇️ Download Master_ToC.md",
+            data=(st.session_state.toc_md or "").encode("utf-8"),
+            file_name="Master_ToC.md",
+            mime="text/markdown",
+        )
+
+
+# =========================
+# 16) NOTE KEEPER + AI MAGICS (9 total; 6 original + 3 new)
+# =========================
+
 def build_magic_prompt(magic: str) -> str:
+    # Original 6
     if magic == "Structured Markdown (510(k)-aware)":
         return (
             "You are an expert regulatory scribe.\n"
             "Convert the user's raw note into clean, well-structured Markdown suitable for a 510(k) file.\n"
             "Use clear headings, bullets, and tables. Do not invent new information.\n"
             f"Highlight 10–30 important keywords by wrapping them in "
-            f"<span style='color:{CORAL_COLOR};font-weight:600;'>keyword</span>.\n"
+            f"<span style='color:{CORAL_COLOR};font-weight:650;'>keyword</span>.\n"
         )
     if magic == "Regulatory Entity Table (20 entities)":
         return (
@@ -1592,26 +1596,48 @@ def build_magic_prompt(magic: str) -> str:
             "Do NOT add color markup yourself. Just leave the text as-is; "
             "color will be applied by the client."
         )
-    return "You are a helpful AI Note Keeper for 510(k) reviewers."
+
+    # +++ 3 additional AI features (new)
+    if magic == "PII/PHI Redactor (safe sharing)":
+        return (
+            "You are a compliance-minded editor.\n"
+            "Redact potential PII/PHI from the note while preserving meaning.\n"
+            "Replace sensitive spans with tags like [NAME], [EMAIL], [PHONE], [ADDRESS], [DOB], [MRN].\n"
+            "Do not invent information. Output Markdown only.\n"
+        )
+    if magic == "Evidence-to-Claim Traceability Table":
+        return (
+            "Build a traceability table linking claims to evidence found in the note.\n"
+            "Output a Markdown table:\n"
+            "| Claim | Evidence Snippet | Evidence Type (test/standard/labeling/etc.) | Confidence | Gaps |\n"
+            "Then add a short section 'Top 5 Gaps' as bullets.\n"
+        )
+    if magic == "Timeline Builder (events & deadlines)":
+        return (
+            "Extract a timeline from the note: dates, events, milestones, deadlines.\n"
+            "Output:\n"
+            "1) A concise narrative, then\n"
+            "2) A Markdown table:\n"
+            "| Date (or TBD) | Event | Owner | Dependency | Notes |\n"
+            "Sort chronologically when possible.\n"
+        )
+
+    return "You are a helpful AI Note Keeper for regulatory workflows."
 
 
 def note_keeper_tab():
-    st.subheader("🧾 AI Note Keeper · With AI Magics")
+    st.subheader("🧾 AI Note Keeper · Paste/Upload → Organized Markdown + AI Magics")
 
     col_in, col_out = st.columns([2, 2])
 
     with col_in:
-        st.markdown("**1. Input Note (text / markdown / file)**")
+        st.markdown("**1) Input Note (text / markdown / file)**")
         note_file = st.file_uploader(
             "Upload note (PDF / TXT / MD)",
             type=["pdf", "txt", "md", "markdown"],
             key="note_file",
         )
-        raw_text = st.text_area(
-            "Or paste note here",
-            height=220,
-            key="note_raw_text",
-        )
+        raw_text = st.text_area("Or paste note here", height=220, key="note_raw_text")
 
         if note_file and not raw_text.strip():
             if note_file.type == "application/pdf" or note_file.name.lower().endswith(".pdf"):
@@ -1623,14 +1649,49 @@ def note_keeper_tab():
                     except Exception:
                         t = ""
                     text_pages.append(f"\n\n--- Page {i+1} ---\n{t}")
-                raw_text = "\n".join(text_pages)
+                raw_text = "\n".join(text_pages).strip()
             else:
                 raw_text = note_file.getvalue().decode("utf-8", errors="ignore")
 
-        if st.button("🔁 Load into editor"):
-            st.session_state.note_content = raw_text
+        kwords = st.text_input(
+            "Keywords (comma-separated) → coral highlight in organized markdown",
+            value=st.session_state.doc_workspace.get("keywords", "510(k), predicate, risk, mitigation, labeling"),
+            key="note_kwords",
+        )
 
-        st.markdown("**2. AI Magics**")
+        col_a, col_b = st.columns(2)
+        with col_a:
+            if st.button("🔁 Load into Note Editor", key="note_load"):
+                st.session_state.note_content = raw_text
+        with col_b:
+            if st.button("🧹 Auto-Organize into Markdown (with coral keywords)", type="primary", key="note_auto_org"):
+                if not raw_text.strip():
+                    st.error("No content to organize.")
+                else:
+                    keywords = parse_keywords_csv(kwords)
+                    # Use LLM to organize into markdown (best), fallback to simple highlight
+                    provider = "gemini" if get_api_key("gemini") else "openai"
+                    model = "gemini-2.5-flash" if provider == "gemini" else "gpt-4o-mini"
+                    sys = (
+                        "You are an expert note organizer.\n"
+                        "Transform the note into clean, organized Markdown with headings, bullets, and tables.\n"
+                        "Do not invent content.\n"
+                        f"Wrap important keywords with <span style='color:{CORAL_COLOR};font-weight:650;'>keyword</span>.\n"
+                        f"Suggested keywords: {', '.join(keywords[:60])}\n"
+                        "Output only Markdown."
+                    )
+                    try:
+                        out = run_ad_hoc_llm(provider, model, sys, raw_text, DEFAULT_MAX_TOKENS, 0.2)
+                        st.session_state.note_content = out
+                        log_event("success", "Note auto-organized into Markdown.")
+                    except Exception as e:
+                        # fallback to simple highlight if LLM unavailable
+                        st.session_state.note_content = highlight_keywords_coral(raw_text, keywords)
+                        log_event("error", f"Auto-organize fallback (LLM error): {e}")
+                        st.warning("LLM organize failed; applied simple keyword highlighting instead.")
+
+        st.markdown("---")
+        st.markdown("**2) AI Magics (9 features)**")
         magic = st.selectbox(
             "Choose an AI Magic",
             options=[
@@ -1640,6 +1701,9 @@ def note_keeper_tab():
                 "Testing Coverage Map",
                 "Action Items / Deficiency List",
                 "AI Keywords (color-customizable)",
+                "PII/PHI Redactor (safe sharing)",                 # new
+                "Evidence-to-Claim Traceability Table",           # new
+                "Timeline Builder (events & deadlines)",          # new
             ],
             key="note_magic",
         )
@@ -1650,7 +1714,7 @@ def note_keeper_tab():
         max_tokens = st.number_input(
             "Max Tokens",
             min_value=512,
-            max_value=12000,
+            max_value=DEFAULT_MAX_TOKENS,
             value=4000,
             step=256,
             key="note_max_tokens",
@@ -1658,19 +1722,16 @@ def note_keeper_tab():
 
         if magic == "AI Keywords (color-customizable)":
             st.markdown(
-                "Enter keywords and optional colors: `keyword#FF0000, another keyword#00FF00, third keyword`.\n"
+                "Enter: `keyword#FF0000, another keyword#00FF00, third keyword`.\n"
                 "Keywords without color use coral by default."
             )
-            keyword_spec = st.text_input(
-                "Keywords + colors",
-                key="note_keyword_spec",
-            )
-            run_magic = st.button("🎨 Apply AI Keywords (on current note)")
+            keyword_spec = st.text_input("Keywords + colors", key="note_keyword_spec")
+            run_magic = st.button("🎨 Apply AI Keywords (on current note)", key="note_run_kw")
         else:
-            run_magic = st.button("✨ Run Selected AI Magic")
+            run_magic = st.button("✨ Run Selected AI Magic", type="primary", key="note_run_magic")
 
     with col_out:
-        st.markdown("**3. Note Editor & Preview**")
+        st.markdown("**3) Note Editor & Preview**")
         view_mode = st.radio(
             "View mode",
             options=["Edit (Markdown/Text)", "Preview (Markdown)"],
@@ -1682,20 +1743,19 @@ def note_keeper_tab():
             edited = st.text_area(
                 "Working note (editable)",
                 value=st.session_state.note_content,
-                height=380,
+                height=520,
                 key="note_editor",
             )
             st.session_state.note_content = edited
         else:
-            st.markdown(st.session_state.note_content, unsafe_allow_html=True)
+            st.markdown(st.session_state.note_content or "_No note loaded yet._", unsafe_allow_html=True)
 
         if run_magic:
             if magic == "AI Keywords (color-customizable)":
-                # Client-side coloring
                 base_text = st.session_state.note_content
                 spec = st.session_state.get("note_keyword_spec", "")
-                colored = highlight_keywords_colored(base_text, spec)
-                st.session_state.note_content = colored
+                st.session_state.note_content = highlight_keywords_colored(base_text, spec)
+                log_event("success", "Applied client-side colored keyword highlighting.")
                 st.success("Keywords highlighted with chosen colors.")
             else:
                 if not st.session_state.note_content.strip():
@@ -1713,32 +1773,143 @@ def note_keeper_tab():
                                 temperature=float(temperature),
                             )
                             st.session_state.note_content = out
+                            log_event("success", f"Magic applied: {magic}")
                             st.success("Magic applied. Check the editor/preview.")
                         except Exception as e:
+                            st.session_state.metrics["last_error"] = str(e)
+                            log_event("error", f"Note Magic error ({magic}): {e}")
                             st.error(f"Note Magic error: {e}")
+
+        st.download_button(
+            "⬇️ Download Note.md",
+            data=(st.session_state.note_content or "").encode("utf-8"),
+            file_name="note.md",
+            mime="text/markdown",
+        )
 
 
 # =========================
-# 14. DASHBOARD TAB
+# 17) TAB: AGENTS & SKILLS (edit/upload/download)
+# =========================
+
+def agents_skills_tab():
+    st.subheader("🤖 Agents & Skills Configuration")
+
+    col_agents, col_skills = st.columns(2)
+
+    with col_agents:
+        st.markdown("### agents.yaml")
+        path = "agents.yaml"
+        current_yaml = safe_read_text(path)
+        yaml_text = st.text_area("Edit agents.yaml", value=current_yaml, height=360, key="agents_yaml_editor")
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            if st.button("💾 Save agents.yaml", key="save_agents_yaml"):
+                # validate + normalize before saving
+                try:
+                    raw = yaml.safe_load(yaml_text) or {}
+                except Exception as e:
+                    st.error(f"YAML parse error: {e}")
+                    raw = None
+                if raw is not None:
+                    aligned = normalize_agents_yaml(raw)
+                    safe_write_text(path, yaml.safe_dump(aligned, sort_keys=False, allow_unicode=True))
+                    st.session_state.agents = load_agents_yaml(path)
+                    st.session_state.agent_status = {a.id: "idle" for a in st.session_state.agents}
+                    log_event("success", "agents.yaml saved, normalized, and reloaded.")
+                    st.success("agents.yaml saved (normalized) and reloaded.")
+        with c2:
+            if st.button("🔄 Reload from disk", key="reload_agents_yaml"):
+                st.session_state.agents = load_agents_yaml(path)
+                st.session_state.agent_status = {a.id: "idle" for a in st.session_state.agents}
+                st.rerun()
+        with c3:
+            st.download_button(
+                "⬇️ Download agents.yaml",
+                data=yaml_text.encode("utf-8"),
+                file_name="agents.yaml",
+                mime="text/x-yaml",
+                key="dl_agents_yaml",
+            )
+
+        uploaded_yaml = st.file_uploader("Upload new agents.yaml", type=["yaml", "yml"], key="upload_agents_yaml")
+        if uploaded_yaml:
+            txt = uploaded_yaml.getvalue().decode("utf-8", errors="ignore")
+            try:
+                raw = yaml.safe_load(txt) or {}
+                aligned = normalize_agents_yaml(raw)
+                safe_write_text(path, yaml.safe_dump(aligned, sort_keys=False, allow_unicode=True))
+                st.session_state.agents = load_agents_yaml(path)
+                st.session_state.agent_status = {a.id: "idle" for a in st.session_state.agents}
+                log_event("success", "Uploaded agents.yaml, normalized, and reloaded.")
+                st.success("Uploaded agents.yaml (normalized) and reloaded agents.")
+            except Exception as e:
+                st.error(f"Upload failed: {e}")
+
+    with col_skills:
+        st.markdown("### SKILL.md")
+        skill_path = "SKILL.md"
+        skill_text = safe_read_text(skill_path)
+        skill_editor = st.text_area("Edit SKILL.md", value=skill_text, height=360, key="skill_md_editor")
+
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            if st.button("💾 Save SKILL.md", key="save_skill_md"):
+                safe_write_text(skill_path, skill_editor)
+                st.session_state.skill_md = skill_editor
+                log_event("success", "SKILL.md saved.")
+                st.success("SKILL.md saved.")
+        with s2:
+            st.download_button(
+                "⬇️ Download SKILL.md",
+                data=skill_editor.encode("utf-8"),
+                file_name="SKILL.md",
+                mime="text/markdown",
+                key="dl_skill_md",
+            )
+        with s3:
+            uploaded_skill = st.file_uploader("Upload SKILL.md", type=["md", "markdown"], key="upload_skill_md")
+            if uploaded_skill:
+                txt = uploaded_skill.getvalue().decode("utf-8", errors="ignore")
+                safe_write_text(skill_path, txt)
+                st.session_state.skill_md = txt
+                log_event("success", "Uploaded SKILL.md.")
+                st.success("Uploaded and saved SKILL.md.")
+
+
+# =========================
+# 18) TAB: DASHBOARD (interactive)
 # =========================
 
 def dashboard_tab():
-    st.subheader("📊 Interactive Analytics Dashboard")
+    st.subheader("📊 Interactive Dashboard · Usage · Health · Logs")
 
     m = st.session_state.metrics
-    c1, c2, c3, c4 = st.columns(4)
+    app = st.session_state.app_state
+
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total AI Calls", m["total_runs"])
-    c2.metric("Gemini Calls", m["provider_calls"]["gemini"])
-    c3.metric("OpenAI Calls", m["provider_calls"]["openai"])
-    c4.metric("Last Run Duration (s)", round(m["last_run_duration"], 2))
+    c2.metric("Tokens Used (best-effort)", m["tokens_used"])
+    c3.metric("Mana", app.mana)
+    c4.metric("Level", app.level)
+    c5.metric("Last Run (s)", round(m["last_run_duration"], 2))
 
     st.markdown("#### Provider Usage")
     providers = list(m["provider_calls"].keys())
     values = list(m["provider_calls"].values())
     st.bar_chart({"providers": providers, "calls": values}, x="providers", y="calls")
 
+    st.markdown("#### Runtime Diagnostics")
+    if m.get("last_error"):
+        st.error(f"Last error: {m['last_error']}")
+    st.caption(
+        "Tip: If OCR fails, ensure packages.txt includes `poppler-utils` + `tesseract-ocr`, "
+        "and requirements.txt includes `pdf2image`, `pytesseract`, `Pillow`."
+    )
+
     st.markdown("#### Execution Log Timeline")
-    for log in reversed(st.session_state.execution_log[-50:]):
+    for log in reversed(st.session_state.execution_log[-80:]):
         style = {
             "info": "color:#5DADE2",
             "success": "color:#2ECC71",
@@ -1750,128 +1921,67 @@ def dashboard_tab():
             unsafe_allow_html=True,
         )
 
-
-# =========================
-# 15. AGENTS & SKILLS (EDIT / UPLOAD / DOWNLOAD)
-# =========================
-
-def agents_skills_tab():
-    st.subheader("🤖 Agents & Skills Configuration")
-
-    col_agents, col_skills = st.columns(2)
-
-    with col_agents:
-        st.markdown("### agents.yaml")
-        path = "agents.yaml"
-        current_yaml = ""
-        if os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as f:
-                current_yaml = f.read()
-        yaml_text = st.text_area(
-            "Edit agents.yaml",
-            value=current_yaml,
-            height=320,
-            key="agents_yaml_editor",
-        )
-        col_a1, col_a2, col_a3 = st.columns(3)
-        with col_a1:
-            if st.button("💾 Save agents.yaml"):
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(yaml_text)
-                st.session_state.agents = load_agents_yaml(path)
-                st.success("agents.yaml saved and reloaded.")
-        with col_a2:
-            if st.button("🔄 Reload from disk"):
-                st.session_state.agents = load_agents_yaml(path)
-                st.experimental_rerun()
-        with col_a3:
-            st.download_button(
-                "⬇️ Download agents.yaml",
-                data=yaml_text.encode("utf-8"),
-                file_name="agents.yaml",
-                mime="text/x-yaml",
-            )
-        uploaded_yaml = st.file_uploader("Upload new agents.yaml", type=["yaml", "yml"], key="upload_agents_yaml")
-        if uploaded_yaml:
-            txt = uploaded_yaml.getvalue().decode("utf-8", errors="ignore")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(txt)
-            st.session_state.agents = load_agents_yaml(path)
-            st.success("Uploaded agents.yaml and reloaded agents.")
-
-    with col_skills:
-        st.markdown("### SKILL.md")
-        skill_path = "SKILL.md"
-        skill_text = ""
-        if os.path.exists(skill_path):
-            with open(skill_path, "r", encoding="utf-8") as f:
-                skill_text = f.read()
-        skill_editor = st.text_area(
-            "Edit SKILL.md",
-            value=skill_text,
-            height=320,
-            key="skill_md_editor",
-        )
-        col_s1, col_s2, col_s3 = st.columns(3)
-        with col_s1:
-            if st.button("💾 Save SKILL.md"):
-                with open(skill_path, "w", encoding="utf-8") as f:
-                    f.write(skill_editor)
-                st.success("SKILL.md saved.")
-        with col_s2:
-            st.download_button(
-                "⬇️ Download SKILL.md",
-                data=skill_editor.encode("utf-8"),
-                file_name="SKILL.md",
-                mime="text/markdown",
-            )
-        with col_s3:
-            uploaded_skill = st.file_uploader("Upload SKILL.md", type=["md", "markdown"], key="upload_skill_md")
-            if uploaded_skill:
-                txt = uploaded_skill.getvalue().decode("utf-8", errors="ignore")
-                with open(skill_path, "w", encoding="utf-8") as f:
-                    f.write(txt)
-                st.success("Uploaded and saved SKILL.md.")
+    st.markdown("---")
+    st.markdown("#### Quick Controls")
+    colx, coly, colz = st.columns(3)
+    with colx:
+        if st.button("🧪 Restore Mana to 100", key="dbg_mana"):
+            app.mana = 100
+            log_event("info", "Mana restored to 100 (manual).")
+    with coly:
+        if st.button("🧯 Clear logs", key="dbg_clear_logs"):
+            st.session_state.execution_log = []
+            log_event("info", "Logs cleared.")
+    with colz:
+        if st.button("♻️ Soft Reset session (keep files)", key="dbg_reset"):
+            for k in ["pipeline_results", "pipeline_inputs", "pipeline_view_modes", "ocr_text", "note_content", "toc_md"]:
+                if k in st.session_state:
+                    st.session_state[k] = "" if isinstance(st.session_state[k], str) else {}
+            log_event("info", "Soft reset done.")
 
 
 # =========================
-# 16. SETTINGS / LANGUAGE / THEME
+# 19) SETTINGS SIDEBAR
 # =========================
 
 def settings_sidebar():
     app = st.session_state.app_state
+    lang = app.language
+
     with st.sidebar:
-        st.markdown("## ⚙️ Settings")
-        lang = st.selectbox(
+        st.markdown(f"## ⚙️ {I18N[lang]['settings']}")
+
+        app.language = st.selectbox(
             "Language 語言",
             options=list(LANG_LABELS.keys()),
             format_func=lambda k: LANG_LABELS[k],
             index=list(LANG_LABELS.keys()).index(app.language),
+            key="ui_lang",
         )
-        mode = st.selectbox(
+        lang = app.language
+
+        app.theme_mode = st.selectbox(
             "Theme Mode",
             options=list(THEME_MODE_LABELS.keys()),
             format_func=lambda k: THEME_MODE_LABELS[k],
             index=list(THEME_MODE_LABELS.keys()).index(app.theme_mode),
+            key="ui_theme_mode",
         )
-        app.language = lang
-        app.theme_mode = mode
 
-        st.markdown("### 🎨 Painter Style")
+        st.markdown(f"### 🎨 {I18N[lang]['theme']}")
         theme_ids = [t["id"] for t in PAINTER_THEMES]
         idx = theme_ids.index(app.current_theme_id) if app.current_theme_id in theme_ids else 0
 
         def label_func(i):
             t = PAINTER_THEMES[i]
-            if lang == "en":
-                return t["name_en"]
-            return t["name_zh"]
+            return t["name_en"] if lang == "en" else t["name_zh"]
 
         selected = st.selectbox(
             "Theme",
             options=list(range(len(PAINTER_THEMES))),
             index=idx,
             format_func=label_func,
+            key="ui_painter_theme",
         )
         app.current_theme_id = PAINTER_THEMES[selected]["id"]
 
@@ -1880,50 +1990,51 @@ def settings_sidebar():
         st.markdown("---")
         api_key_input_ui()
 
+        st.markdown("---")
+        st.markdown("### 🧩 Model Quick Reference")
+        st.caption("Available model families are configured in app.py; extend as needed.")
+        st.code("\n".join([f"{k}: {', '.join(v)}" for k, v in AI_MODELS.items()]))
+
 
 # =========================
-# 17. MAIN APP
+# 20) MAIN
 # =========================
 
 def main():
     st.set_page_config(
-        page_title="FDA 510(k) Review Studio · Painter Edition",
-        page_icon="🌸",
+        page_title="Agentic AI Document Intelligence Studio · Painter Edition",
+        page_icon="🧠",
         layout="wide",
     )
+
     init_session_state()
-    inject_global_css()
     settings_sidebar()
+    inject_global_css()
     wow_header()
     wow_status_bar()
 
     tabs = st.tabs(
         [
-            "📑 510(k) Summary",
-            "📘 Review Guidance",
-            "📂 Submission OCR & Agents",
-            "📝 Review Report",
+            "🧠 Document Workspace",
             "🔗 Agent Pipeline",
+            "📚 ToC Pipeline",
             "🧾 AI Note Keeper",
             "🤖 Agents & Skills",
             "📊 Dashboard",
         ]
     )
+
     with tabs[0]:
-        summary_tab()
+        document_workspace_tab()
     with tabs[1]:
-        guidance_tab()
-    with tabs[2]:
-        ocr_agents_tab()
-    with tabs[3]:
-        review_report_tab()
-    with tabs[4]:
         pipeline_tab()
-    with tabs[5]:
+    with tabs[2]:
+        toc_pipeline_tab()
+    with tabs[3]:
         note_keeper_tab()
-    with tabs[6]:
+    with tabs[4]:
         agents_skills_tab()
-    with tabs[7]:
+    with tabs[5]:
         dashboard_tab()
 
 
